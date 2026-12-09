@@ -23,6 +23,11 @@ namespace Components
 	constexpr auto* launcherRegistryKey = L"Software\\fwgclan\\Zombie Warfare 3 Launcher";
 	constexpr auto* noChangelog = "No changelog was supplied for this update.";
 
+	// Capacity of the changelog box in popup_zw3_update.menu (412x95 at textScale 0.21)
+	constexpr std::size_t popupChangelogRows = 10;
+	constexpr std::size_t popupChangelogRowChars = 100;
+	constexpr auto* popupChangelogMore = "[...] Full changelog in the launcher.";
+
 
 	static std::string ReadCurrentVersion()
 	{
@@ -148,6 +153,65 @@ namespace Components
 			> std::tie(installedVersion->major, installedVersion->minor, installedVersion->patch);
 	}
 
+	// The popup draws the changelog into a fixed box without clipping or scrolling, so longer notes would run over the buttons
+	static std::string FitChangelogToPopup(const std::string& changelog)
+	{
+		const auto countRows = [](const std::string& line)
+		{
+			return std::max<std::size_t>(1, (line.size() + popupChangelogRowChars - 1) / popupChangelogRowChars);
+		};
+
+		std::vector<std::string> lines;
+		std::istringstream stream(changelog);
+		std::string line;
+		std::size_t totalRows = 0;
+
+		while (std::getline(stream, line))
+		{
+			Utils::String::RTrim(line);
+			totalRows += countRows(line);
+			lines.push_back(line);
+		}
+
+		if (totalRows <= popupChangelogRows)
+		{
+			return changelog;
+		}
+
+		// The last row is kept for the marker that tells the player there is more
+		std::size_t rows = 0;
+		std::size_t count = 0;
+
+		while (count < lines.size() && rows + countRows(lines[count]) < popupChangelogRows)
+		{
+			rows += countRows(lines[count]);
+			++count;
+		}
+
+		while (count > 0 && lines[count - 1].empty())
+		{
+			--count;
+		}
+
+		std::string fitted;
+
+		for (std::size_t i = 0; i < count; ++i)
+		{
+			fitted.append(lines[i]);
+			fitted.push_back('\n');
+		}
+
+		// A single paragraph that is too long on its own still has to show its beginning
+		if (count == 0)
+		{
+			fitted.append(lines.front().substr(0, (popupChangelogRows - 1) * popupChangelogRowChars));
+			fitted.push_back('\n');
+		}
+
+		fitted.append(popupChangelogMore);
+		return fitted;
+	}
+
 	static std::optional<UpdateManifest> TryParseManifest(const std::string& yaml)
 	{
 		UpdateManifest manifest;
@@ -207,6 +271,7 @@ namespace Components
 			manifest.changelog = noChangelog;
 		}
 
+		manifest.changelog = FitChangelogToPopup(manifest.changelog);
 		return manifest;
 	}
 

@@ -16,7 +16,11 @@
 namespace Components
 {
 	constexpr auto* updateManifestUrl = "https://zw3.eu/dl/launcher/game_update.yaml";
-	constexpr auto* installGuideUrl = "https://forum.alterware.dev/t/how-to-install-the-alterware-launcher/56";
+	constexpr auto* websiteUrl = "https://zw3.eu";
+	constexpr auto* launcherName = L"Zombie Warfare 3 Launcher";
+	constexpr auto* launcherExe = L"zw3_launcher.exe";
+	constexpr auto* launcherShortcut = L"Zombie Warfare 3 Launcher.lnk";
+	constexpr auto* launcherRegistryKey = L"Software\\fwgclan\\Zombie Warfare 3 Launcher";
 	constexpr auto* noChangelog = "No changelog was supplied for this update.";
 
 
@@ -105,6 +109,7 @@ namespace Components
 	static Dvar::Var cl_updateChangelog;
 	static Dvar::Var cl_updateStatus;
 	static Dvar::Var cl_updatePopupDisabled;
+	static Dvar::Var cl_updateLauncherFound;
 
 	static std::atomic_bool isUpdateCheckRunning = false;
 	static bool isClientInitialized = false;
@@ -224,6 +229,15 @@ namespace Components
 		isStartupUpdateCheckComplete = isComplete;
 	}
 
+	static std::optional<std::filesystem::path> TryFindLauncher();
+
+	static bool OpenUpdatePopup()
+	{
+		// The popup tells the player whether the update button starts the launcher or opens the website
+		cl_updateLauncherFound.Set(TryFindLauncher().has_value());
+		return Game::Menus_OpenByName(Game::uiContext, "popup_zw3_update");
+	}
+
 	static bool ShowStartupUpdatePopup()
 	{
 		// Initialization can pump frames before the saved config has finished.
@@ -270,7 +284,7 @@ namespace Components
 			return false;
 		}
 
-		return Game::Menus_OpenByName(Game::uiContext, "popup_zw3_update");
+		return OpenUpdatePopup();
 	}
 
 	static void CheckForUpdate()
@@ -346,93 +360,138 @@ namespace Components
 		}, Scheduler::Pipeline::MAIN);
 	}
 
-	static std::optional<std::string> TryFindLauncher()
+	static bool IsExistingFile(const std::filesystem::path& path)
 	{
-		std::vector<std::string> launcherNames = { "zw3_launcher.exe", "zw3-launcher.exe", "Zombie Warfare 3 Launcher.exe" };
+		std::error_code error;
+		return std::filesystem::is_regular_file(path, error);
+	}
 
-		if (Utils::IsWineEnvironment())
+	static std::optional<std::filesystem::path> TryGetShellFolder(const int folder)
+	{
+		wchar_t path[MAX_PATH]{};
+
+		if (FAILED(SHGetFolderPathW(nullptr, folder, nullptr, SHGFP_TYPE_CURRENT, path)))
 		{
-			launcherNames.emplace_back("zw3-launcher");
+			return std::nullopt;
 		}
 
-		for (const std::string& name : launcherNames)
+		return std::filesystem::path(path);
+	}
+
+	static std::optional<std::filesystem::path> TryGetEnvironmentFolder(const wchar_t* const variable)
+	{
+		wchar_t path[MAX_PATH]{};
+		const auto length = GetEnvironmentVariableW(variable, path, MAX_PATH);
+
+		if (!length || length >= MAX_PATH)
 		{
-			if (Utils::IO::FileExists(name))
-			{
-				return name;
-			}
+			return std::nullopt;
 		}
 
-		for (const char* const variable : { "ProgramW6432", "ProgramFiles", "ProgramFiles(x86)" })
+		return std::filesystem::path(path);
+	}
+
+	// The launcher installers store their target folder here: the MSI as "InstallDir", the NSIS setup as the default value.
+	static std::optional<std::filesystem::path> TryReadLauncherInstallDir()
+	{
+		for (const wchar_t* const value : { L"InstallDir", L"" })
 		{
-			const char* const programFiles = std::getenv(variable);
+			wchar_t path[MAX_PATH]{};
+			DWORD size = sizeof(path);
 
-			if (!programFiles)
+			const auto result = RegGetValueW(HKEY_CURRENT_USER, launcherRegistryKey, value, RRF_RT_REG_SZ, nullptr, path, &size);
+
+			if (result == ERROR_SUCCESS && path[0] != L'\0')
 			{
-				continue;
-			}
-
-			const auto installed = std::filesystem::path(programFiles) / "Zombie Warfare 3 Launcher" / "zw3_launcher.exe";
-
-			if (Utils::IO::FileExists(installed.string()))
-			{
-				return installed.string();
-			}
-		}
-
-		const char* const localAppData = std::getenv("LOCALAPPDATA");
-
-		if (localAppData)
-		{
-			const auto programs = std::filesystem::path(localAppData) / "Programs";
-			const std::filesystem::path candidates[] =
-			{
-				programs / "Zombie Warfare 3 Launcher" / "zw3_launcher.exe",
-				programs / "zw3_launcher" / "zw3_launcher.exe",
-			};
-
-			for (const auto& candidate : candidates)
-			{
-				if (Utils::IO::FileExists(candidate.string()))
-				{
-					return candidate.string();
-				}
-			}
-		}
-
-		for (const std::string& name : launcherNames)
-		{
-			char resolved[MAX_PATH]{};
-
-			if (SearchPathA(nullptr, name.data(), nullptr, ARRAYSIZE(resolved), resolved, nullptr) != 0)
-			{
-				return std::string(resolved);
+				return std::filesystem::path(path);
 			}
 		}
 
 		return std::nullopt;
 	}
 
-	static bool TryStartLauncher(const std::string& launcher)
+	static std::optional<std::filesystem::path> TryFindLauncher()
 	{
-		const std::filesystem::path workingDir = std::filesystem::current_path();
-		const std::wstring application = (workingDir / Utils::String::Convert(launcher)).wstring();
-		std::wstring commandLine = std::format(L"\"{}\" iw4x --pass \"{}\"", application, Utils::GetLaunchParameters());
+		std::vector<std::filesystem::path> candidates;
+		std::error_code error;
 
-		SetEnvironmentVariableA("MW2_INSTALL", workingDir.string().data());
+		// A portable launcher placed next to the game
+		const auto gameDir = std::filesystem::current_path(error);
 
-		STARTUPINFOW startupInfo{};
-		startupInfo.cb = sizeof(startupInfo);
-		PROCESS_INFORMATION processInfo{};
-
-		if (!CreateProcessW(application.data(), commandLine.data(), nullptr, nullptr, FALSE, 0, nullptr, workingDir.wstring().data(), &startupInfo, &processInfo))
+		if (!error)
 		{
-			Logger::Error("updater: could not start {}, error {}\n", launcher, GetLastError());
+			for (const wchar_t* const name : { launcherExe, L"zw3-launcher.exe", L"Zombie Warfare 3 Launcher.exe" })
+			{
+				candidates.emplace_back(gameDir / name);
+			}
+
+			if (Utils::IsWineEnvironment())
+			{
+				candidates.emplace_back(gameDir / L"zw3-launcher");
+			}
+		}
+
+		if (const auto installDir = TryReadLauncherInstallDir())
+		{
+			candidates.emplace_back(*installDir / launcherExe);
+		}
+
+		if (const auto localAppData = TryGetShellFolder(CSIDL_LOCAL_APPDATA))
+		{
+			candidates.emplace_back(*localAppData / launcherName / launcherExe);
+			candidates.emplace_back(*localAppData / L"Programs" / launcherName / launcherExe);
+		}
+
+		for (const wchar_t* const variable : { L"ProgramW6432", L"ProgramFiles", L"ProgramFiles(x86)" })
+		{
+			if (const auto programFiles = TryGetEnvironmentFolder(variable))
+			{
+				candidates.emplace_back(*programFiles / launcherName / launcherExe);
+			}
+		}
+
+		// Start Menu shortcuts cover installs into a custom folder
+		for (const int folder : { CSIDL_COMMON_PROGRAMS, CSIDL_PROGRAMS })
+		{
+			if (const auto programs = TryGetShellFolder(folder))
+			{
+				candidates.emplace_back(*programs / launcherName / launcherShortcut);
+				candidates.emplace_back(*programs / launcherShortcut);
+			}
+		}
+
+		for (const auto& candidate : candidates)
+		{
+			if (IsExistingFile(candidate))
+			{
+				return candidate;
+			}
+		}
+
+		return std::nullopt;
+	}
+
+	static bool TryStartLauncher(const std::filesystem::path& launcher)
+	{
+		// A shortcut brings its own working directory
+		const bool isShortcut = _wcsicmp(launcher.extension().c_str(), L".lnk") == 0;
+		const std::wstring directory = launcher.parent_path().wstring();
+
+		SHELLEXECUTEINFOW info{};
+		info.cbSize = sizeof(info);
+		// The game quits right after this, so the launch must have finished by the time we return
+		info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+		info.lpVerb = L"open";
+		info.lpFile = launcher.c_str();
+		info.lpDirectory = isShortcut ? nullptr : directory.c_str();
+		info.nShow = SW_SHOWNORMAL;
+
+		if (!ShellExecuteExW(&info))
+		{
+			Logger::Print("updater: could not start {}, error {}\n", launcher.string(), GetLastError());
 			return false;
 		}
 
-		CloseHandle(processInfo.hThread);
-		CloseHandle(processInfo.hProcess);
 		return true;
 	}
 
@@ -449,6 +508,7 @@ namespace Components
 			cl_updateChangelog = Dvar::Register("cl_updateChangelog", "", Game::DVAR_INTERNAL, "Changelog for the latest ZW3 update");
 			cl_updateStatus = Dvar::Register("cl_updateStatus", "Checking for updates...", Game::DVAR_INTERNAL, "Readable ZW3 updater status");
 			cl_updatePopupDisabled = Dvar::Register("cl_updatePopupDisabled", false, Game::DVAR_ARCHIVE, "Do not automatically show the ZW3 update popup at startup");
+			cl_updateLauncherFound = Dvar::Register("cl_updateLauncherFound", false, Game::DVAR_INTERNAL, "Whether the ZW3 launcher is installed");
 
 			Scheduler::Once(CheckForUpdate, Scheduler::Pipeline::ASYNC);
 			if (!Dedicated::IsEnabled() && !ZoneBuilder::IsEnabled())
@@ -466,14 +526,10 @@ namespace Components
 		{
 			const auto launcher = TryFindLauncher();
 
-			if (!launcher)
+			// Without a working launcher the player has to get it from the website
+			if (!launcher || !TryStartLauncher(*launcher))
 			{
-				Utils::OpenUrl(installGuideUrl);
-				return;
-			}
-
-			if (!TryStartLauncher(*launcher))
-			{
+				Utils::OpenUrl(websiteUrl);
 				return;
 			}
 
@@ -487,7 +543,7 @@ namespace Components
 				return;
 			}
 
-			Game::Menus_OpenByName(Game::uiContext, "popup_zw3_update");
+			OpenUpdatePopup();
 		});
 
 		UIScript::Add("neverShowUpdatePopup", []([[maybe_unused]] const UIScript::Token& token)

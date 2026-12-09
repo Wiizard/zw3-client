@@ -9,6 +9,7 @@
 #include "Logger.hpp"
 #include "Menus.hpp"
 #include "Scheduler.hpp"
+#include "UIFeeder.hpp"
 #include "UIScript.hpp"
 #include "ZoneBuilder.hpp"
 #include <fstream>
@@ -23,10 +24,9 @@ namespace Components
 	constexpr auto* launcherRegistryKey = L"Software\\fwgclan\\Zombie Warfare 3 Launcher";
 	constexpr auto* noChangelog = "No changelog was supplied for this update.";
 
-	// Capacity of the changelog box in popup_zw3_update.menu (412x95 at textScale 0.21)
-	constexpr std::size_t popupChangelogRows = 10;
-	constexpr std::size_t popupChangelogRowChars = 100;
-	constexpr auto* popupChangelogMore = "[...] Full changelog in the launcher.";
+	// The changelog list in popup_zw3_update.menu: one feeder row per line, about 400 wide at textScale 0.21
+	constexpr float updateChangelogFeeder = 67.0f;
+	constexpr std::size_t updateChangelogRowChars = 110;
 
 
 	static std::string ReadCurrentVersion()
@@ -116,6 +116,9 @@ namespace Components
 	static Dvar::Var cl_updatePopupDisabled;
 	static Dvar::Var cl_updateLauncherFound;
 
+	// Only touched on the main thread, where the menu reads it
+	static std::vector<std::string> updateChangelogRows;
+
 	static std::atomic_bool isUpdateCheckRunning = false;
 	static bool isClientInitialized = false;
 	static bool isStartupUpdateCheckComplete = false;
@@ -153,63 +156,52 @@ namespace Components
 			> std::tie(installedVersion->major, installedVersion->minor, installedVersion->patch);
 	}
 
-	// The popup draws the changelog into a fixed box without clipping or scrolling, so longer notes would run over the buttons
-	static std::string FitChangelogToPopup(const std::string& changelog)
+	// A list row is a single line, so the popup needs the changelog wrapped in advance
+	static std::vector<std::string> WrapChangelog(const std::string& changelog)
 	{
-		const auto countRows = [](const std::string& line)
-		{
-			return std::max<std::size_t>(1, (line.size() + popupChangelogRowChars - 1) / popupChangelogRowChars);
-		};
-
-		std::vector<std::string> lines;
+		std::vector<std::string> rows;
 		std::istringstream stream(changelog);
 		std::string line;
-		std::size_t totalRows = 0;
 
 		while (std::getline(stream, line))
 		{
 			Utils::String::RTrim(line);
-			totalRows += countRows(line);
-			lines.push_back(line);
+
+			while (line.size() > updateChangelogRowChars)
+			{
+				auto splitAt = line.rfind(' ', updateChangelogRowChars);
+
+				// A break close to the start would leave a nearly empty row and may never shorten the line
+				if (splitAt == std::string::npos || splitAt < updateChangelogRowChars / 2)
+				{
+					splitAt = updateChangelogRowChars;
+				}
+
+				rows.push_back(line.substr(0, splitAt));
+				line.erase(0, splitAt);
+				Utils::String::LTrim(line);
+				line.insert(0, "  ");
+			}
+
+			rows.push_back(line);
 		}
 
-		if (totalRows <= popupChangelogRows)
+		return rows;
+	}
+
+	static unsigned int GetChangelogRowCount()
+	{
+		return static_cast<unsigned int>(updateChangelogRows.size());
+	}
+
+	static const char* GetChangelogRowText(const unsigned int index, const int column)
+	{
+		if (column != 0 || index >= updateChangelogRows.size())
 		{
-			return changelog;
+			return "";
 		}
 
-		// The last row is kept for the marker that tells the player there is more
-		std::size_t rows = 0;
-		std::size_t count = 0;
-
-		while (count < lines.size() && rows + countRows(lines[count]) < popupChangelogRows)
-		{
-			rows += countRows(lines[count]);
-			++count;
-		}
-
-		while (count > 0 && lines[count - 1].empty())
-		{
-			--count;
-		}
-
-		std::string fitted;
-
-		for (std::size_t i = 0; i < count; ++i)
-		{
-			fitted.append(lines[i]);
-			fitted.push_back('\n');
-		}
-
-		// A single paragraph that is too long on its own still has to show its beginning
-		if (count == 0)
-		{
-			fitted.append(lines.front().substr(0, (popupChangelogRows - 1) * popupChangelogRowChars));
-			fitted.push_back('\n');
-		}
-
-		fitted.append(popupChangelogMore);
-		return fitted;
+		return updateChangelogRows[index].data();
 	}
 
 	static std::optional<UpdateManifest> TryParseManifest(const std::string& yaml)
@@ -271,7 +263,6 @@ namespace Components
 			manifest.changelog = noChangelog;
 		}
 
-		manifest.changelog = FitChangelogToPopup(manifest.changelog);
 		return manifest;
 	}
 
@@ -290,6 +281,7 @@ namespace Components
 		cl_updateVersion.Set(version);
 		cl_updateCurrentVersion.Set(GetCurrentVersion());
 		cl_updateChangelog.Set(changelog);
+		updateChangelogRows = WrapChangelog(changelog);
 		cl_updateStatus.Set(status);
 		isStartupUpdateCheckComplete = isComplete;
 	}
@@ -300,7 +292,15 @@ namespace Components
 	{
 		// The popup tells the player whether the update button starts the launcher or opens the website
 		cl_updateLauncherFound.Set(TryFindLauncher().has_value());
-		return Game::Menus_OpenByName(Game::uiContext, "popup_zw3_update");
+
+		if (!Game::Menus_OpenByName(Game::uiContext, "popup_zw3_update"))
+		{
+			return false;
+		}
+
+		// The list keeps its scroll position between openings
+		UIFeeder::Select(updateChangelogFeeder, 0, true);
+		return true;
 	}
 
 	static bool ShowStartupUpdatePopup()
@@ -563,6 +563,7 @@ namespace Components
 	Updater::Updater()
 	{
 		Menus::Add("ui_mp/popup_zw3_update.menu");
+		UIFeeder::Add(updateChangelogFeeder, GetChangelogRowCount, GetChangelogRowText, [](unsigned int) {});
 		Events::OnClientInit([] { isClientInitialized = true; });
 
 		Events::OnDvarInit([]

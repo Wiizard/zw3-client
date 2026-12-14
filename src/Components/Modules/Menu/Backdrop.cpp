@@ -3333,6 +3333,16 @@ namespace Components
           free_level_zones (h, s.zones);
         }
 
+        // Our map went in through the one usermap slot (Engine::LoadMap), and
+        // a backdrop that starts while this load is under way (the load
+        // screen draws the menus) takes that slot after the level's IWD was
+        // mounted, and keeps it through the free above. Mount the level's
+        // IWD again, or its images that only it has fail to load: weapon,
+        // HUD, effect and filter images, which are read from it later.
+        //
+        if (map != nullptr)
+          Maps::PrepareUsermap (map, false, false);
+
         level_load_original (map);
       }
 

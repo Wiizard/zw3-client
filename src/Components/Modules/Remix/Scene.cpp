@@ -54,6 +54,7 @@ namespace Components::Remix
 	static bool isWeatherEnabled = true;
 	static bool isOffscreenWorldEnabled = true;
 	static SceneWarmup sceneWarmup;
+	static bool frameHasGameScene = false;
 	static void PrepareFrame(IDirect3DDevice9* device);
 
 	static bool hasAttempted = false;
@@ -208,7 +209,7 @@ namespace Components::Remix
 		if (isScene)
 		{
 			EndSceneView();
-			sceneWarmup.ObserveScene(GetMapIdentity(), GetTickCount64());
+			frameHasGameScene = true;
 		}
 	}
 
@@ -915,7 +916,10 @@ namespace Components::Remix
 		stats.hasDevice = device != nullptr;
 		const bool isInGame = Game::CL_IsCgameInitialized(0);
 		SetRasterMenuRendering(!isInGame || isFullscreenUi.load());
-		if (!isInGame) sceneWarmup.Reset();
+		const std::uintptr_t world = GetMapIdentity();
+		const std::uintptr_t gameWorld = isInGame && !didFault ? world : 0;
+		sceneWarmup.BeginWorld(gameWorld, GetTickCount64());
+		if (!gameWorld) frameHasGameScene = false;
 
 		static bool hasAppliedConfig = false;
 
@@ -931,7 +935,7 @@ namespace Components::Remix
 		{
 			std::string mapName;
 
-			if (GetMapIdentity())
+			if (world)
 			{
 				mapName = GetMapName();
 			}
@@ -988,12 +992,17 @@ namespace Components::Remix
 
 	float GetSceneStartupOpacity()
 	{
-		return sceneWarmup.Opacity(GetTickCount64());
+		return IsRasterMenuRendering() ? 0.0f : sceneWarmup.Opacity(GetTickCount64());
 	}
 
 	void OnPresent(IDirect3DDevice9*)
 	{
 		if (!Core::IsRemixMode()) return;
+		if (frameHasGameScene && !IsRasterMenuRendering() && sceneWarmup.ObserveFrame(GetTickCount64()))
+		{
+			Log() << "remix: fading in the game after the initial scene frames";
+		}
+		frameHasGameScene = false;
 		Device::AdvanceFrameCapture();
 		EndProfileFrame();
 		LogPerformance();
@@ -1186,6 +1195,7 @@ namespace Components::Remix
 	void OnDeviceLost()
 	{
 		sceneWarmup.Reset();
+		frameHasGameScene = false;
 		ResetTextureTags();
 		ForgetSkyMaterial();
 		ReleaseWeather();

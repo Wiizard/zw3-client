@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <algorithm>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -22,6 +23,7 @@
 namespace Components::Remix
 {
 	using AddWorldSurfacesDpvs = void(__fastcall*)(unsigned int, float*, float*, unsigned int);
+	using QueueWorldCell = void(__fastcall*)(unsigned int, unsigned int, float*, unsigned int, unsigned int);
 	using GetLodForDist = int(__fastcall*)(void*, float, float);
 
 	struct PatchGroup
@@ -93,8 +95,16 @@ namespace Components::Remix
 	static std::atomic<int> keptModelCount = 0;
 	static bool isEntityCullingDisabledRequested = false;
 	static bool isSteadyModelDetailRequested = false;
-	static unsigned keptModelsVersion = 0;
-	static std::uintptr_t keptModelsWorld = 0;
+	static unsigned cullingOverridesVersion = 0;
+	static std::uintptr_t cullingOverridesWorld = 0;
+
+	struct ResolvedCellLinks
+	{
+		std::uintptr_t world = 0;
+		std::vector<std::pair<unsigned int, unsigned int>> cells;
+	};
+
+	static std::atomic<std::shared_ptr<const ResolvedCellLinks>> activeCellLinks;
 
 	int CellForPoint(const float* point)
 	{
@@ -118,7 +128,6 @@ namespace Components::Remix
 
 	static void __fastcall AddWorldSurfacesDpvsDetour(unsigned int cell, float* viewPlane, float* planes, unsigned int count)
 	{
-
 		if (appliedLevel != CullingLevel::Engine)
 		{
 			viewPlane[3] += appliedRadius;
@@ -135,6 +144,28 @@ namespace Components::Remix
 		}
 
 		originalAddWorldSurfacesDpvs(cell, viewPlane, planes, count);
+
+		const auto links = activeCellLinks.load();
+		if (!links || links->world != GetMapIdentity())
+		{
+			return;
+		}
+		const auto visible = ReadAt<std::uint32_t*>(Engine::RebaseAddress(Iw4::visibleWorldCells));
+		if (!visible)
+		{
+			return;
+		}
+		const auto queueCell = reinterpret_cast<QueueWorldCell>(Engine::RebaseAddress(Iw4::queueWorldCellFunction));
+		for (const auto& [from, to] : links->cells)
+		{
+			const std::uint32_t bit = 0x80000000u >> (to % 32);
+			if (from == cell && !(visible[to / 32] & bit))
+			{
+				// Use the engine's whole-cell path so off-screen shadow casters survive portal clipping.
+				queueCell(0, to, planes, 0, 0);
+				visible[to / 32] |= bit;
+			}
+		}
 	}
 
 	static int __fastcall GetLodForDistDetour(void* model, float lodDistance, float cullDistance)
@@ -388,22 +419,43 @@ namespace Components::Remix
 			  << " models the map settings keep are on this map, they are never culled by distance";
 	}
 
-	static void ResolveKeptModels()
+	static void ResolveCullingOverrides()
 	{
-		keptModelsVersion = GetMapSettingsVersion();
-		keptModelsWorld = GetMapIdentity();
+		cullingOverridesVersion = GetMapSettingsVersion();
+		cullingOverridesWorld = GetMapIdentity();
 
-		Engine::RunOnMainThread([names = GetMapSettings().keptModels]
+		Engine::RunOnMainThread([names = GetMapSettings().keptModels, links = GetMapSettings().cullingCellLinks,
+			world = cullingOverridesWorld]
 		{
 			ResolveKeptModelsOnMainThread(names);
+			if (!world || world != GetMapIdentity() || links.empty())
+			{
+				activeCellLinks.store(nullptr);
+				return;
+			}
+			auto resolved = std::make_shared<ResolvedCellLinks>();
+			resolved->world = world;
+			const auto worldPtr = ReadAt<std::uintptr_t>(Engine::RebaseAddress(Engine::CurrentBuild().gfxWorld));
+			const int cellCount = ReadAt<int>(worldPtr + Iw4::worldCellCount);
+			for (const CullingCellLink& link : links)
+			{
+				const int from = CellForPoint(link.from);
+				const int to = CellForPoint(link.to);
+				if (from >= 0 && to >= 0 && from < cellCount && to < cellCount && from != to)
+				{
+					resolved->cells.emplace_back(from, to);
+					Log() << "remix: view from cell " << from << " keeps shadow geometry in cell " << to;
+				}
+			}
+			activeCellLinks.store(resolved->cells.empty() ? nullptr : resolved);
 		});
 	}
 
 	void UpdateCulling()
 	{
-		if (keptModelsVersion != GetMapSettingsVersion() || keptModelsWorld != GetMapIdentity())
+		if (cullingOverridesVersion != GetMapSettingsVersion() || cullingOverridesWorld != GetMapIdentity())
 		{
-			ResolveKeptModels();
+			ResolveCullingOverrides();
 		}
 
 		const MapSettings& mapSettings = GetMapSettings();

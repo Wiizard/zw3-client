@@ -431,7 +431,11 @@ namespace Components::GSC
 	constexpr std::uint32_t programBufferSize = 0x1000000;
 
 	constexpr std::uintptr_t MT_Alloc = 0x14021E0A0;
+	constexpr std::uintptr_t MT_AllocIndex = 0x14021E0C0;
 	constexpr std::uintptr_t MT_Free = 0x14021E700;
+	constexpr std::uintptr_t MT_FreeIndex = 0x14021E800;
+	constexpr std::uintptr_t MT_FreeBitmap = 0x141EEF600;
+	constexpr std::uintptr_t Sys_Error = 0x1402A4F90;
 	constexpr std::uintptr_t Sys_OutOfMemErrorInternal = 0x1402A5770;
 	static const std::uint8_t mtAllocBytes[] =
 	{
@@ -444,10 +448,14 @@ namespace Components::GSC
 		0xEC, 0x0E, 0xC1, 0x01, 0x48, 0x2B, 0xCF,
 	};
 	constexpr std::size_t memoryNodeSize = 12;
+	constexpr unsigned int stringNodeCount = 0x10000;
+	constexpr unsigned int bitsPerWord = 32;
 
 	static HANDLE scriptHeap = nullptr;
 	static Utils::Hook mtAllocHook;
 	static Utils::Hook mtFreeHook;
+	static Utils::Hook mtAllocIndexHook;
+	static Utils::Hook mtFreeIndexHook;
 
 	static std::size_t MemoryTreeBlockSize(const int numBytes)
 	{
@@ -473,7 +481,7 @@ namespace Components::GSC
 		HeapFree(scriptHeap, 0, block);
 	}
 
-	static void MoveMemoryTreeBlocks()
+	static bool MoveMemoryTreeBlocks()
 	{
 		const bool isExpected = Utils::Hook::MatchesBytes(MT_Alloc, mtAllocBytes, sizeof(mtAllocBytes))
 			&& Utils::Hook::MatchesBytes(MT_Free, mtFreeBytes, sizeof(mtFreeBytes));
@@ -481,7 +489,7 @@ namespace Components::GSC
 		if (!isExpected)
 		{
 			Logger::Error("script: MT_Alloc or MT_Free does not read as expected, vectors and thread stacks stay in the script string memory\n");
-			return;
+			return false;
 		}
 
 		scriptHeap = HeapCreate(0, 0, 0);
@@ -489,7 +497,7 @@ namespace Components::GSC
 		if (!scriptHeap)
 		{
 			Logger::Error("script: could not create the script heap, vectors and thread stacks stay in the script string memory\n");
-			return;
+			return false;
 		}
 
 		bool isSeated = mtAllocHook.Initialize(MT_Alloc, reinterpret_cast<void*>(MT_Alloc_Hk), HOOK_JUMP)->Install()->IsInstalled();
@@ -504,11 +512,179 @@ namespace Components::GSC
 			scriptHeap = nullptr;
 
 			Logger::Error("script: could not redirect MT_Alloc and MT_Free, vectors and thread stacks stay in the script string memory\n");
-			return;
+			return false;
 		}
 
 		mtAllocHook.Quick();
 		mtFreeHook.Quick();
+		return true;
+	}
+
+	// The native string table still addresses 12-byte nodes with 16-bit IDs.
+	// Only the indexed string allocator uses exact lengths. VM heap blocks still round up.
+	static std::mutex stringBitmapMutex;
+	static std::uint32_t* stringFreeBitmap;
+	static constexpr unsigned int maxSmallStringNodes = 16;
+	static std::array<unsigned int, maxSmallStringNodes> smallStringSearchHints{};
+
+	static unsigned int FindStringNodes(unsigned int index, const unsigned int count)
+	{
+		while (index + count <= stringNodeCount)
+		{
+			const unsigned int bit = index % bitsPerWord;
+			const std::uint32_t word = stringFreeBitmap[index / bitsPerWord] << bit;
+			if (!(word & 0x80000000))
+			{
+				index += std::min<unsigned int>(std::countl_zero(word), bitsPerWord - bit);
+				continue;
+			}
+
+			unsigned int end = index + std::countl_one(word);
+			while (end < index + count && end % bitsPerWord == 0)
+			{
+				const auto next = std::countl_one(stringFreeBitmap[end / bitsPerWord]);
+				end += next;
+				if (next != bitsPerWord)
+				{
+					break;
+				}
+			}
+			if (end >= index + count)
+			{
+				return index;
+			}
+			index = end + 1;
+		}
+		return 0;
+	}
+
+	static unsigned int FindLargeStringNodes(const unsigned int count)
+	{
+		unsigned int end = stringNodeCount;
+		while (end > count)
+		{
+			const unsigned int last = end - 1;
+			const unsigned int available = last % bitsPerWord + 1;
+			const std::uint32_t word = stringFreeBitmap[last / bitsPerWord] >> (bitsPerWord - available);
+			if (!(word & 1u))
+			{
+				end -= std::min<unsigned int>(std::countr_zero(word), available);
+				continue;
+			}
+
+			unsigned int start = end - std::countr_one(word);
+			while (end - start < count && start != 0 && start % bitsPerWord == 0)
+			{
+				const auto previous = std::countr_one(stringFreeBitmap[start / bitsPerWord - 1]);
+				start -= previous;
+				if (previous != bitsPerWord)
+				{
+					break;
+				}
+			}
+			if (end - start >= count)
+			{
+				return end - count;
+			}
+			end = start == 0 ? 0 : start - 1;
+		}
+		return 0;
+	}
+
+	static void MarkStringNodes(unsigned int index, unsigned int count, const bool free)
+	{
+		while (count != 0)
+		{
+			const unsigned int bit = index % bitsPerWord;
+			const unsigned int width = std::min(count, bitsPerWord - bit);
+			const std::uint32_t mask = (UINT32_MAX << (bitsPerWord - width)) >> bit;
+			auto& word = stringFreeBitmap[index / bitsPerWord];
+			word = free ? word | mask : word & ~mask;
+			index += width;
+			count -= width;
+		}
+	}
+
+	static unsigned int StringNodeCount(const int bytes)
+	{
+		return (static_cast<unsigned int>(bytes) + memoryNodeSize - 1) / memoryNodeSize;
+	}
+
+	static unsigned int MT_AllocStringIndex(const int bytes, [[maybe_unused]] const int type)
+	{
+		if (bytes > 0 && bytes < 0x10000)
+		{
+			const unsigned int count = StringNodeCount(bytes);
+			std::scoped_lock lock(stringBitmapMutex);
+			unsigned int index;
+			// Keep short strings packed at the bottom and long file reads near the top.
+			if (count <= maxSmallStringNodes)
+			{
+				auto& hint = smallStringSearchHints[count - 1];
+				index = FindStringNodes(std::max(hint, 1u), count);
+				if (!index && hint > 1)
+				{
+					index = FindStringNodes(1, count);
+				}
+				if (index)
+				{
+					hint = index + count;
+				}
+			}
+			else
+			{
+				index = FindLargeStringNodes(count);
+			}
+			if (index)
+			{
+				MarkStringNodes(index, count, false);
+				return index;
+			}
+		}
+
+		// Com_Error formats its message using this same arena and would recurse if it is full.
+		reinterpret_cast<void(*)(const char*, ...)>(Utils::Hook::Rebase(Sys_Error))(
+			"MT_AllocIndex: failed allocation of %d bytes for script usage", bytes);
+		std::terminate();
+	}
+
+	static void MT_FreeStringIndex(const unsigned int index, const int bytes)
+	{
+		std::scoped_lock lock(stringBitmapMutex);
+		MarkStringNodes(index, StringNodeCount(bytes), true);
+		// A newly available run may start before the block that was freed.
+		for (unsigned int offset = 0; offset < maxSmallStringNodes; ++offset)
+		{
+			const unsigned int firstCandidate = index > offset ? index - offset : 1;
+			auto& hint = smallStringSearchHints[offset];
+			hint = std::min(hint, firstCandidate);
+		}
+	}
+
+	static void CompactScriptStrings()
+	{
+		static constexpr std::uint8_t allocBytes[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10 };
+		static constexpr std::uint8_t freeBytes[] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0xD9, 0x8B, 0xCA };
+		if (!Utils::Hook::MatchesBytes(MT_AllocIndex, allocBytes, sizeof(allocBytes))
+			|| !Utils::Hook::MatchesBytes(MT_FreeIndex, freeBytes, sizeof(freeBytes)))
+		{
+			Logger::Warning("script: indexed allocator does not match the expected engine code\n");
+			return;
+		}
+
+		stringFreeBitmap = reinterpret_cast<std::uint32_t*>(Utils::Hook::Rebase(MT_FreeBitmap));
+		const bool allocInstalled = mtAllocIndexHook.Initialize(MT_AllocIndex, reinterpret_cast<void*>(MT_AllocStringIndex), HOOK_JUMP)->Install()->IsInstalled();
+		const bool freeInstalled = mtFreeIndexHook.Initialize(MT_FreeIndex, reinterpret_cast<void*>(MT_FreeStringIndex), HOOK_JUMP)->Install()->IsInstalled();
+		if (!allocInstalled || !freeInstalled)
+		{
+			mtAllocIndexHook.Uninstall();
+			mtFreeIndexHook.Uninstall();
+			Logger::Warning("script: could not install the compact string allocator\n");
+			return;
+		}
+
+		mtAllocIndexHook.Quick();
+		mtFreeIndexHook.Quick();
 	}
 
 	Script::Script()
@@ -532,7 +708,10 @@ namespace Components::GSC
 			Logger::Error("script: the program buffer's Hunk_UserCreate does not read as expected, it stays 1.5 MiB\n");
 		}
 
-		MoveMemoryTreeBlocks();
+		if (MoveMemoryTreeBlocks())
+		{
+			CompactScriptStrings();
+		}
 
 		struct CallSite
 		{

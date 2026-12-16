@@ -864,11 +864,10 @@ namespace Components::Remix
 		return name.substr(0, 4) == "ter_" || name.find("_ter_") != std::string_view::npos;
 	}
 
-	// Converted maps sometimes cover a gap with a blended layer alone (Kino's eb_ter_trashpile_blend over the gap in
-	// the static model floor mtl_p_jun_floor_broken). Layers are tagged as decals so they sit cleanly on their base,
-	// but a Remix decal over nothing shows the sky. Every opaque triangle of the world and of the static models goes
-	// into a grid; a blended world material with more than a fifth of its sampled triangles over nothing is a
-	// floating layer and is kept as plain blended geometry.
+	static std::unordered_set<std::uintptr_t> supportedTerrainLayers;
+
+	// A terrain layer can fill a gap in one part of the map and cover an opaque surface elsewhere. Keep the
+	// original texture available for the gap and use a decal copy for supported materials sharing that texture.
 	static void FindFloatingLayers(const WorldSource& source,
 		std::unordered_map<std::uintptr_t, std::vector<BatchSurface>>& surfacesByMaterial,
 		const std::vector<std::uintptr_t>& materialOrder, const std::vector<StaticSurfaceRecord>& props,
@@ -881,6 +880,25 @@ namespace Components::Remix
 		static constexpr int samplesPerLayer = 96;
 		static constexpr float floatingShare = 0.2f;
 
+		std::vector<std::uintptr_t> layers;
+		bool hasTerrainLayer = false;
+		for (const std::uintptr_t material : materialOrder)
+		{
+			if (IsBlendedMaterial(material))
+			{
+				layers.push_back(material);
+				const char* name = ReadAt<const char*>(material);
+				hasTerrainLayer |= name && IsTerrainLayerName(name);
+			}
+		}
+		supportedTerrainLayers.clear();
+		if (!hasTerrainLayer)
+		{
+			// No material can mark a texture as floating, so there is no support to measure.
+			SetFloatingLayers({});
+			return;
+		}
+
 		struct Triangle
 		{
 			float corners[3][3];
@@ -888,7 +906,6 @@ namespace Components::Remix
 
 		std::vector<Triangle> opaque;
 		std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> grid;
-		std::vector<std::uintptr_t> layers;
 
 		const auto cellKey = [](int x, int y, int z)
 		{
@@ -935,7 +952,6 @@ namespace Components::Remix
 		{
 			if (IsBlendedMaterial(material))
 			{
-				layers.push_back(material);
 				continue;
 			}
 
@@ -1054,21 +1070,14 @@ namespace Components::Remix
 			return false;
 		};
 
-		std::unordered_set<std::uint64_t> floating;
-
-		for (const std::uintptr_t material : layers)
+		const auto measureSupport = [&](std::uintptr_t material)
 		{
-			const std::vector<BatchSurface>& surfaces = surfacesByMaterial[material];
+			const std::vector<BatchSurface>& surfaces = surfacesByMaterial.at(material);
 			std::size_t triangleTotal = 0;
 
 			for (const BatchSurface& surface : surfaces)
 			{
 				triangleTotal += surface.triCount;
-			}
-
-			if (triangleTotal == 0)
-			{
-				continue;
 			}
 
 			const std::size_t step = std::max<std::size_t>(1, triangleTotal / samplesPerLayer);
@@ -1098,6 +1107,17 @@ namespace Components::Remix
 				}
 			}
 
+			return std::pair{ sampled, sampled - supported };
+		};
+
+		const auto needsSolidLayer = [](int sampled, int unsupported)
+		{
+			return static_cast<float>(unsupported) > floatingShare * static_cast<float>(sampled);
+		};
+
+		std::unordered_set<std::uint64_t> floating;
+		for (const std::uintptr_t material : layers)
+		{
 			const char* name = ReadAt<const char*>(material);
 
 			// Only terrain layers (eb_ter_, jun_ter_, glo_ter_...): decals often hang past a wall's edge and glass
@@ -1107,20 +1127,39 @@ namespace Components::Remix
 				continue;
 			}
 
+			const auto [sampled, unsupported] = measureSupport(material);
 			std::uint64_t colourHash = 0;
-			const bool isFloating = static_cast<float>(sampled - supported) > floatingShare * static_cast<float>(sampled);
+			const bool isFloating = needsSolidLayer(sampled, unsupported);
 
 			if (isFloating && TryGetMaterialColourHash(material, colourHash))
 			{
 				floating.insert(colourHash);
 			}
 
-			Log() << "remix: terrain layer " << name << " has nothing under " << sampled - supported << " of " << sampled
+			Log() << "remix: terrain layer " << name << " has nothing under " << unsupported << " of " << sampled
 				  << " sampled triangles" << (isFloating ? ", it plugs a gap: drawn solid, not as a decal" : "");
 		}
 
+		if (!floating.empty())
+		{
+			for (const std::uintptr_t material : layers)
+			{
+				std::uint64_t colourHash = 0;
+				if (!TryGetMaterialColourHash(material, colourHash) || !floating.contains(colourHash))
+				{
+					continue;
+				}
+				const auto [sampled, unsupported] = measureSupport(material);
+				if (sampled > 0 && !needsSolidLayer(sampled, unsupported))
+				{
+					supportedTerrainLayers.insert(material);
+				}
+			}
+		}
+
 		Log() << "remix: layer check against " << opaque.size() << " opaque triangles (" << props.size()
-			  << " static model surfaces), " << floating.size() << " floating layers";
+			  << " static model surfaces), " << floating.size() << " floating layer textures shared with "
+			  << supportedTerrainLayers.size() << " supported materials";
 		SetFloatingLayers(floating);
 	}
 
@@ -1247,41 +1286,11 @@ namespace Components::Remix
 			return false;
 		}
 
-		const UINT capacity = static_cast<UINT>(totalIndices);
-
-		if (FAILED(device->CreateVertexBuffer(capacity * static_cast<UINT>(sizeof(WorldVertex)), D3DUSAGE_WRITEONLY,
-				worldVertexFormat, D3DPOOL_DEFAULT, &batchVertexBuffer, nullptr)))
-		{
-			batchVertexBuffer = nullptr;
-			return false;
-		}
-
-		if (FAILED(device->CreateIndexBuffer(capacity * static_cast<UINT>(sizeof(std::uint32_t)), D3DUSAGE_WRITEONLY,
-				D3DFMT_INDEX32, D3DPOOL_DEFAULT, &batchIndexBuffer, nullptr)))
-		{
-			batchIndexBuffer = nullptr;
-			ReleaseMaterialBatches();
-			return false;
-		}
-
-		void* vertexData = nullptr;
-		void* indexData = nullptr;
-
-		if (FAILED(batchVertexBuffer->Lock(0, 0, &vertexData, 0)))
-		{
-			ReleaseMaterialBatches();
-			return false;
-		}
-
-		if (FAILED(batchIndexBuffer->Lock(0, 0, &indexData, 0)))
-		{
-			batchVertexBuffer->Unlock();
-			ReleaseMaterialBatches();
-			return false;
-		}
-
-		auto* vertices = static_cast<WorldVertex*>(vertexData);
-		auto* indices = static_cast<std::uint32_t*>(indexData);
+		// Pack the geometry on the CPU so the GPU buffers hold only the data actually drawn.
+		std::vector<WorldVertex> vertices;
+		std::vector<std::uint32_t> indices;
+		vertices.reserve(std::min<std::uint64_t>(source.vertexCount, totalIndices));
+		indices.reserve(totalIndices);
 		constexpr std::uint32_t unmapped = 0xFFFFFFFFu;
 		std::vector<std::uint32_t> remap(source.vertexCount, unmapped);
 		std::vector<std::uint32_t> touched;
@@ -1378,11 +1387,11 @@ namespace Components::Remix
 							remap[engineVertex] = vertexCursor;
 							touched.push_back(engineVertex);
 							ConvertWorldVertex(source.vertices + engineVertex * Iw4::worldVertexStride,
-								vertices[vertexCursor]);
+								vertices.emplace_back());
 							++vertexCursor;
 						}
 
-						indices[indexCursor] = remap[engineVertex];
+						indices.push_back(remap[engineVertex]);
 						GrowBounds(chunk.bounds, vertices[remap[engineVertex]].position);
 						++indexCursor;
 					}
@@ -1430,13 +1439,37 @@ namespace Components::Remix
 			materialBatches[material] = batch;
 		}
 
+		const UINT vertexBytes = vertexCursor * static_cast<UINT>(sizeof(WorldVertex));
+		const UINT indexBytes = indexCursor * static_cast<UINT>(sizeof(std::uint32_t));
+		if (FAILED(device->CreateVertexBuffer(vertexBytes, D3DUSAGE_WRITEONLY,
+				worldVertexFormat, D3DPOOL_DEFAULT, &batchVertexBuffer, nullptr))
+			|| FAILED(device->CreateIndexBuffer(indexBytes, D3DUSAGE_WRITEONLY,
+				D3DFMT_INDEX32, D3DPOOL_DEFAULT, &batchIndexBuffer, nullptr)))
+		{
+			return false;
+		}
+
+		void* vertexData = nullptr;
+		if (FAILED(batchVertexBuffer->Lock(0, 0, &vertexData, 0)))
+		{
+			return false;
+		}
+		std::memcpy(vertexData, vertices.data(), vertexBytes);
 		batchVertexBuffer->Unlock();
+
+		void* indexData = nullptr;
+		if (FAILED(batchIndexBuffer->Lock(0, 0, &indexData, 0)))
+		{
+			return false;
+		}
+		std::memcpy(indexData, indices.data(), indexBytes);
 		batchIndexBuffer->Unlock();
 
 		stats.materialBatches = static_cast<unsigned>(materialBatches.size());
 
 		Log() << "remix: grouped the map's surfaces into " << stats.materialBatches << " material batches ("
-			  << vertexCursor << " vertices, " << indexCursor << " indices), one draw per material instead of"
+			  << vertexCursor << " vertices, " << indexCursor << " indices, " << (vertexBytes + indexBytes) / (1024u * 1024u)
+			  << " MiB), one draw per material instead of"
 				 " one per surface";
 
 		return true;
@@ -3680,14 +3713,15 @@ namespace Components::Remix
 		return twin;
 	}
 
-	static IDirect3DTexture9* TryGetLayerTwin(IDirect3DDevice9* device, std::uintptr_t material, IDirect3DTexture9* colorMap)
+	static IDirect3DTexture9* TryGetLayerTwin(IDirect3DDevice9* device, std::uintptr_t material,
+		IDirect3DTexture9* colorMap, bool isSupportedTerrainLayer)
 	{
 		const std::uintptr_t colourImage = FindColorMapImage(material);
 		std::uint64_t colourHash = 0;
 
 		if (!colourImage
 			|| !Device::TryGetTextureHash(ReadAt<const void*>(colourImage + Iw4::gfxImageTexture), colourHash)
-			|| !IsSharedLayerTexture(colourHash))
+			|| (!isSupportedTerrainLayer && !IsSharedLayerTexture(colourHash)))
 		{
 			return nullptr;
 		}
@@ -3836,17 +3870,20 @@ namespace Components::Remix
 
 			if (isMultiply)
 			{
-				const int lowest = std::min({ red, green, blue });
-				const int coverage = 255 - lowest;
-
-				if (coverage == 0)
+				// Match the perceived contrast of a raster multiply decal with a black mask.
+				// Remix blends in linear light, so convert the display-space multiplier to linear.
+				static const auto darkeningMask = []
 				{
-					texel = PackColour(0, 0, 0, 0);
-					continue;
-				}
-
-				texel = PackColour((red - lowest) * 255 / coverage, (green - lowest) * 255 / coverage,
-					(blue - lowest) * 255 / coverage, coverage);
+					std::array<int, 256> opacity{};
+					for (int multiplier = 0; multiplier < 256; ++multiplier)
+					{
+						const float linear = std::pow(multiplier / 255.0f, 2.2f);
+						opacity[multiplier] = static_cast<int>(std::lround(255.0f * (1.0f - linear)));
+					}
+					return opacity;
+				}();
+				const int multiplier = (54 * red + 183 * green + 19 * blue + 128) >> 8;
+				texel = PackColour(0, 0, 0, darkeningMask[multiplier]);
 				continue;
 			}
 
@@ -5636,7 +5673,8 @@ namespace Components::Remix
 		device->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
 
 		std::uint64_t layerHash = 0;
-		const bool isFloatingLayer = isBlending && TryGetMaterialColourHash(material, layerHash)
+		const bool isSupportedTerrainLayer = isBlending && supportedTerrainLayers.contains(material);
+		const bool isFloatingLayer = isBlending && !isSupportedTerrainLayer && TryGetMaterialColourHash(material, layerHash)
 			&& IsFloatingLayer(layerHash);
 
 		if (isFloatingLayer)
@@ -5744,14 +5782,18 @@ namespace Components::Remix
 
 			IDirect3DTexture9* layerTwin = nullptr;
 
-			if ((isBlending || isCutoutDecal) && !isWaterSurface)
+			if ((isBlending || isCutoutDecal) && !isWaterSurface && !isFloatingLayer)
 			{
-				layerTwin = TryGetLayerTwin(device, material, colorMap);
+				layerTwin = TryGetLayerTwin(device, material, colorMap, isSupportedTerrainLayer);
 			}
 
 			if (layerTwin)
 			{
 				colorMap = layerTwin;
+				if (isSupportedTerrainLayer && isDumping)
+				{
+					CopyName(dumpRow.action, sizeof(dumpRow.action), "terrain: supported decal copy");
+				}
 			}
 
 			const bool isScreenBlend = isBlending && sourceBlend == D3DBLEND_INVDESTCOLOR && destinationBlend == D3DBLEND_ONE;
@@ -7673,6 +7715,8 @@ namespace Components::Remix
 		ReleaseCamoTextures();
 		ReleaseMaterialBatches();
 		ReleaseStaticModelBatches();
+		supportedTerrainLayers.clear();
+		SetFloatingLayers({});
 		surfaceSpots.clear();
 		++surfaceSpotsVersion;
 

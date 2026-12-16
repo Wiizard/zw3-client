@@ -1491,6 +1491,17 @@ namespace Components
 		return sequence - acknowledged;
 	}
 
+	static void AcknowledgeTestClientCommands(Game::client_s* client)
+	{
+		// A test client never reads its reliable commands. The engine acknowledges them only in
+		// SV_SendMessageToClient, so a bot that gets no snapshot for a while (bandwidth budget
+		// spent on real players, or a fragmented snapshot still going out) piles up commands
+		// until SV_AddServerCommand drops it with EXE_SERVERCOMMANDOVERFLOW.
+		if (!client || !client->bIsTestClient) return;
+		auto* bytes = reinterpret_cast<unsigned char*>(client);
+		*reinterpret_cast<unsigned*>(bytes + 0x20E74) = *reinterpret_cast<const unsigned*>(bytes + 0x20E70);
+	}
+
 	static bool QueueLocalServerCommand(Game::client_s* client, int type, const char* text, AddServerCommand send)
 	{
 		if (!client || !text || !*text || client->bIsTestClient ||
@@ -1745,6 +1756,7 @@ namespace Components
 	void Network::SV_AddServerCommand_Hook(Game::client_s* client, int type, const char* text)
 	{
 		const auto addServerCommand = reinterpret_cast<void(*)(Game::client_s*, int, const char*)>(addServerCommandHooks[0].GetOriginal());
+		AcknowledgeTestClientCommands(client);
 		if (QueueLocalServerCommand(client, type, text, addServerCommand)) return;
 
 		if (!text || !*text || !IsX86Client(client))

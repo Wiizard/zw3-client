@@ -1601,6 +1601,12 @@ namespace Components
 	}
 
 	constexpr std::size_t materialSortKey = 0x9;
+	constexpr unsigned char cameraRegionLitTrans = 1;
+	constexpr unsigned char cameraRegionEmissive = 2;
+	constexpr std::size_t techniqueEmissive = 5;
+	constexpr std::size_t techniqueLitFirst = 9;
+	constexpr std::size_t techniqueLitLast = 36;
+	constexpr unsigned char noStateBits = 0xFF;
 	constexpr std::size_t imageCategory = 0xA;
 	constexpr std::size_t gfxWorldSortKeyEffectDecal = 52;
 	constexpr std::size_t gfxWorldSortKeyEffectAuto = 56;
@@ -1650,6 +1656,24 @@ namespace Components
 		if (name == "wc/codo_ui_viewer_black_decal3" || name == "wc/codo_ui_viewer_black_decal2" || name == "wc/hint_arrows01" || name == "wc/hint_arrows02")
 		{
 			bytes[materialSortKey] = 0xE;
+		}
+
+		// A lit-trans material without a lit technique only has its emissive one to draw with.
+		// In the lit-trans list that drew without the world's depth: the nova gas zombie's glass
+		// mask showed through walls as a black shape. The emissive list draws it depth-tested.
+		auto* const material = static_cast<Game::Material*>(asset);
+		if (material->cameraRegion == cameraRegionLitTrans && material->stateBitsEntry[techniqueEmissive] != noStateBits)
+		{
+			bool hasLitTechnique = false;
+			for (std::size_t technique = techniqueLitFirst; technique <= techniqueLitLast; ++technique)
+			{
+				hasLitTechnique = hasLitTechnique || material->stateBitsEntry[technique] != noStateBits;
+			}
+
+			if (!hasLitTechnique)
+			{
+				material->cameraRegion = cameraRegionEmissive;
+			}
 		}
 	}
 

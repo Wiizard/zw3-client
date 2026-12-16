@@ -84,6 +84,9 @@ namespace Components
 	constexpr std::size_t gameWorldMpName = 8;
 	constexpr std::size_t gameWorldSpGlassData = 104;
 	static std::atomic<bool> isSPMap;
+	// G_InitGlass reads the piece array and count, then the name count and names, from its
+	// source. Zeroed, it is a world without glass: no pieces and no names to register.
+	alignas(16) static std::uint8_t emptyGlassData[256]{};
 
 	constexpr std::uintptr_t staticModelSortJnz = 0x14005383A;
 	static const std::uint8_t sortCountJnz[] = { 0x75, 0x07 };
@@ -931,15 +934,22 @@ namespace Components
 		const auto* const mpName = *reinterpret_cast<const char**>(Utils::Hook::Rebase(G_InitGlass_GlassSource - gameWorldMpName));
 		auto* const spWorld = static_cast<std::uint8_t*>(Game::DB_XAssetPool[Game::ASSET_TYPE_GAMEWORLD_SP]);
 		const bool usesSpWorld = isSPMap || !mpName || !*glassSource;
+		void* source = *glassSource;
 
-		if (!usesSpWorld || !spWorld)
+		if (usesSpWorld && spWorld)
 		{
-			glassInit();
-			return;
+			source = *reinterpret_cast<void**>(spWorld + gameWorldSpGlassData);
+		}
+
+		// A world without glass data (a converted map with no G_GlassData, or no SP world to
+		// borrow it from) would make the engine read the piece count from address 8.
+		if (!source)
+		{
+			source = emptyGlassData;
 		}
 
 		void* const saved = *glassSource;
-		*glassSource = *reinterpret_cast<void**>(spWorld + gameWorldSpGlassData);
+		*glassSource = source;
 		glassInit();
 		*glassSource = saved;
 	}

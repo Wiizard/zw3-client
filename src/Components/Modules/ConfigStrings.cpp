@@ -19,9 +19,9 @@ namespace Components
 		int dataCount;
 	};
 
-	static_assert(sizeof(ReallocatedGameState::stringOffsets) == 0xEC70);
-	static_assert(offsetof(ReallocatedGameState, dataCount) == 0x8EC70);
-	static_assert(sizeof(ReallocatedGameState) == 0x8EC74);
+	static_assert(sizeof(ReallocatedGameState::stringOffsets) == 0xF810);
+	static_assert(offsetof(ReallocatedGameState, dataCount) == 0x8F810);
+	static_assert(sizeof(ReallocatedGameState) == 0x8F814);
 
 	constexpr std::int32_t gameStateIndexBits = 14;
 
@@ -278,7 +278,26 @@ namespace Components
 
 	constexpr int SCRIPT_MODEL_ANIMS_FIRST = DEV_DVAR_CONFIGSTRINGS_FIRST + ConfigStrings::DEV_DVAR_CONFIGSTRINGS_CAPACITY * 2;
 
-	static_assert(SCRIPT_MODEL_ANIMS_FIRST + ConfigStrings::SCRIPT_MODEL_ANIM_LIMIT == ConfigStrings::MAX_CONFIGSTRINGS);
+	constexpr int CS_EFFECT_NAMES = 0x785;
+	constexpr int EXTRA_EFFECTS_FIRST = SCRIPT_MODEL_ANIMS_FIRST + ConfigStrings::SCRIPT_MODEL_ANIM_LIMIT;
+	constexpr int EXTRA_EFFECTS_COUNT = ConfigStrings::EFFECT_LIMIT - ConfigStrings::BASE_EFFECT_LIMIT;
+
+	static_assert(EXTRA_EFFECTS_FIRST + EXTRA_EFFECTS_COUNT == ConfigStrings::MAX_CONFIGSTRINGS);
+
+	constexpr std::uintptr_t FX_Register = 0x14014D4C0;
+
+	// The client's effect table once PatchEffects moved it, sized for EFFECT_LIMIT ids.
+	static void** clientEffects = nullptr;
+
+	static void* RegisterEffect(const char* name)
+	{
+		if (!name || !*name)
+		{
+			return nullptr;
+		}
+
+		return reinterpret_cast<void*(*)(const char*)>(Utils::Hook::Rebase(FX_Register))(name);
+	}
 
 	constexpr std::uintptr_t modelNameCalls[] = { 0x1400E9BB4, 0x1400E9C4A, 0x1400EA1FA };
 
@@ -331,6 +350,17 @@ namespace Components
 			if (index > X64_LAST_CONFIGSTRING && index <= EXTRA_WEAPONS_LAST)
 			{
 				Game::CG_SetupWeaponDef(localClientNum, static_cast<unsigned int>(index - CS_WEAPONFILES));
+				return;
+			}
+		}
+
+		if (params.Size() > 1 && clientEffects)
+		{
+			const int index = std::atoi(params.Get(1));
+
+			if (index >= EXTRA_EFFECTS_FIRST && index < EXTRA_EFFECTS_FIRST + EXTRA_EFFECTS_COUNT)
+			{
+				clientEffects[BASE_EFFECT_LIMIT + index - EXTRA_EFFECTS_FIRST] = RegisterEffect(Game::CL_GetConfigString(index));
 				return;
 			}
 		}
@@ -775,6 +805,251 @@ namespace Components
 		Utils::Hook::Set<std::uint32_t>(scriptMoverAnimIndexField + 16, scriptMoverAnimIndexBits);
 	}
 
+	// Effects: the game keeps 255 (configstrings 1926..2180, an 8-bit id in fx entities and a
+	// 256-entry table on the client). TranZit's map and ZW3's own effects together pass that.
+	// Ids 256 and up get their own configstring range, the client table moves to a bigger block,
+	// and the checks and the 8-bit id field are raised to EFFECT_LIMIT.
+	constexpr std::uintptr_t cgEffects = 0x1404761A0;
+	constexpr std::uintptr_t GScr_LoadFx_EffectIndexCall = 0x14017EA71;
+	constexpr std::uintptr_t G_EffectIndex = 0x1401AADA0;
+	constexpr std::uintptr_t CG_RegisterGraphics_SmokeEffectCall = 0x1400D9D1A;
+	constexpr std::uintptr_t levelInitializing = 0x141867058;
+	constexpr std::uintptr_t scrConstEmptyString = 0x1417CC2E0;
+	constexpr std::uint32_t effectIndexBits = 10;
+
+	// The fx-on-tag configstrings carry the id as "%03d": the client adds the three characters
+	// and indexes the table with a base that takes their '0's back out.
+	constexpr std::int32_t effectDigitsBias = -('0' * 111) * static_cast<std::int32_t>(sizeof(void*));
+
+	static_assert(ConfigStrings::EFFECT_LIMIT <= 1000);
+	static_assert(ConfigStrings::EFFECT_LIMIT <= (1 << effectIndexBits));
+
+	enum class EffectSiteKind
+	{
+		ImageRelative,
+		RipRelative,
+	};
+
+	struct EffectTableSite
+	{
+		std::uintptr_t address;
+		std::uint8_t length;
+		std::uint8_t operandOffset;
+		EffectSiteKind kind;
+		std::int32_t bias;
+	};
+
+	static const EffectTableSite effectTableSites[] =
+	{
+		{ 0x1400AE8D5, 8, 4, EffectSiteKind::ImageRelative, 0 },
+		{ 0x1400AE997, 8, 4, EffectSiteKind::ImageRelative, effectDigitsBias },
+		{ 0x1400D2FA5, 8, 4, EffectSiteKind::ImageRelative, 0 },
+		{ 0x1400D59D6, 7, 3, EffectSiteKind::RipRelative, 0 },
+		{ 0x1400D6EEB, 7, 3, EffectSiteKind::RipRelative, effectDigitsBias },
+		{ 0x1400D9CCC, 7, 3, EffectSiteKind::RipRelative, 0 },
+		{ 0x1400D9CE3, 7, 3, EffectSiteKind::RipRelative, static_cast<std::int32_t>(sizeof(void*)) },
+		{ 0x1400D9CEA, 7, 3, EffectSiteKind::RipRelative, ConfigStrings::BASE_EFFECT_LIMIT * static_cast<std::int32_t>(sizeof(void*)) },
+		{ 0x1400DA41B, 7, 3, EffectSiteKind::RipRelative, effectDigitsBias },
+		{ 0x1400E61E3, 8, 4, EffectSiteKind::ImageRelative, 0 },
+	};
+
+	struct EffectValueSite
+	{
+		std::uintptr_t address;
+		std::uint8_t length;
+		std::uint8_t operandOffset;
+		std::uint8_t bytes[6];
+		std::int32_t value;
+	};
+
+	static const EffectValueSite effectValueSites[] =
+	{
+		// CG_EntityEvent's EV_PLAY_FX, then playFx (three paths), playFxOnTag, stopFxOnTag and
+		// playFxOnTagForClients: each takes ids 1..255 through "id - 1 <= 254".
+		{ 0x1400AE8CA, 5, 1, { 0x3D, 0xFE, 0x00, 0x00, 0x00 }, ConfigStrings::EFFECT_LIMIT - 2 },
+		{ 0x14017EB21, 5, 1, { 0x3D, 0xFE, 0x00, 0x00, 0x00 }, ConfigStrings::EFFECT_LIMIT - 2 },
+		{ 0x14017EC48, 5, 1, { 0x3D, 0xFE, 0x00, 0x00, 0x00 }, ConfigStrings::EFFECT_LIMIT - 2 },
+		{ 0x14017ECF1, 5, 1, { 0x3D, 0xFE, 0x00, 0x00, 0x00 }, ConfigStrings::EFFECT_LIMIT - 2 },
+		{ 0x14017EDB1, 6, 2, { 0x81, 0xF9, 0xFE, 0x00, 0x00, 0x00 }, ConfigStrings::EFFECT_LIMIT - 2 },
+		{ 0x14017EE6A, 6, 2, { 0x81, 0xF9, 0xFE, 0x00, 0x00, 0x00 }, ConfigStrings::EFFECT_LIMIT - 2 },
+		{ 0x14017F0D8, 5, 1, { 0x3D, 0xFE, 0x00, 0x00, 0x00 }, ConfigStrings::EFFECT_LIMIT - 2 },
+		// CG_RegisterGraphics clears the table before it loads it.
+		{ 0x1400D9CD3, 6, 2, { 0x41, 0xB8, 0x00, 0x08, 0x00, 0x00 }, ConfigStrings::EFFECT_LIMIT * static_cast<std::int32_t>(sizeof(void*)) },
+	};
+
+	// spawnFx and playLoopedFx store the id as "movzx edx, sil": it becomes "mov edx, esi".
+	constexpr std::uintptr_t effectIdByteStores[] = { 0x1401A7CE9, 0x1401A77F8 };
+	static const std::uint8_t effectIdByteStore[] = { 0x40, 0x0F, 0xB6, 0xD6 };
+	constexpr std::uint32_t effectIdStore = 0x9090F289;
+
+	// un1, the effect id, in the ET_FX and ET_LOOP_FX netfield tables.
+	constexpr std::uintptr_t effectIdFields[] = { 0x1403913D8, 0x1403944B0 };
+	constexpr std::uint32_t effectIdFieldOffset = 216;
+	constexpr std::uint32_t baseEffectIdBits = 8;
+
+	static Utils::Hook effectIndexHook;
+	static Utils::Hook registerEffectsHook;
+
+	static std::int64_t EncodeEffectSite(const EffectTableSite& site, std::uintptr_t table)
+	{
+		const auto target = static_cast<std::int64_t>(table) + site.bias;
+
+		if (site.kind == EffectSiteKind::ImageRelative)
+		{
+			return target - static_cast<std::int64_t>(Utils::Hook::Rebase(imageBase));
+		}
+
+		return target - static_cast<std::int64_t>(Utils::Hook::Rebase(site.address) + site.length);
+	}
+
+	static bool IsServerConfigStringSet(int index)
+	{
+		return Game::SV_GetConfigstringConst(index) != Utils::Hook::Get<std::uint16_t>(scrConstEmptyString);
+	}
+
+	int ConfigStrings::G_EffectIndex_Hook(const char* name)
+	{
+		const auto original = reinterpret_cast<int(*)(const char*)>(effectIndexHook.GetOriginal());
+
+		// While the game's 255 have room its own search finds and creates them.
+		if (!name || !*name || !IsServerConfigStringSet(CS_EFFECT_NAMES + BASE_EFFECT_LIMIT - 1))
+		{
+			return original(name);
+		}
+
+		const auto findIndex = reinterpret_cast<int(*)(const char*, int, int, int, const char*)>(Utils::Hook::Rebase(G_FindConfigstringIndex));
+
+		if (const int effect = findIndex(name, CS_EFFECT_NAMES, BASE_EFFECT_LIMIT, 0, nullptr))
+		{
+			return effect;
+		}
+
+		const int create = Utils::Hook::Get<int>(levelInitializing);
+
+		if (const int extra = findIndex(name, EXTRA_EFFECTS_FIRST - 1, EXTRA_EFFECTS_COUNT + 1, create, nullptr))
+		{
+			return BASE_EFFECT_LIMIT - 1 + extra;
+		}
+
+		// Not precached once the level runs: the game's own path reports it.
+		return original(name);
+	}
+
+	void* ConfigStrings::CG_RegisterEffects_Hook(const char* name)
+	{
+		for (int i = 0; i < EXTRA_EFFECTS_COUNT; ++i)
+		{
+			clientEffects[BASE_EFFECT_LIMIT + i] = RegisterEffect(Game::CL_GetConfigString(EXTRA_EFFECTS_FIRST + i));
+		}
+
+		return RegisterEffect(name);
+	}
+
+	void ConfigStrings::PatchEffects()
+	{
+		if (!HasRaisedTables())
+		{
+			Logger::Error("configstrings: the tables were not raised, so effects stay at 255\n");
+			return;
+		}
+
+		const std::uintptr_t baseTable = Utils::Hook::Rebase(cgEffects);
+		bool isExpected = Utils::Hook::BranchesTo(GScr_LoadFx_EffectIndexCall, G_EffectIndex, HOOK_CALL)
+			&& Utils::Hook::BranchesTo(CG_RegisterGraphics_SmokeEffectCall, FX_Register, HOOK_CALL);
+
+		for (const EffectTableSite& site : effectTableSites)
+		{
+			isExpected = isExpected && Utils::Hook::Get<std::int32_t>(site.address + site.operandOffset) == EncodeEffectSite(site, baseTable);
+		}
+
+		for (const EffectValueSite& site : effectValueSites)
+		{
+			isExpected = isExpected && Utils::Hook::MatchesBytes(site.address, site.bytes, site.length);
+		}
+
+		for (const std::uintptr_t store : effectIdByteStores)
+		{
+			isExpected = isExpected && Utils::Hook::MatchesBytes(store, effectIdByteStore, sizeof(effectIdByteStore));
+		}
+
+		for (const std::uintptr_t field : effectIdFields)
+		{
+			isExpected = isExpected && Utils::Hook::Get<std::uint32_t>(field + 8) == effectIdFieldOffset
+				&& Utils::Hook::Get<std::uint32_t>(field + 16) == baseEffectIdBits;
+		}
+
+		if (!isExpected)
+		{
+			Logger::Error("configstrings: an effect site does not read as expected, left alone, so effects stay at 255\n");
+			return;
+		}
+
+		auto* const table = static_cast<void**>(Utils::Hook::AllocateDataNear(CG_RegisterGraphics_SmokeEffectCall, EFFECT_LIMIT * sizeof(void*)));
+
+		if (!table)
+		{
+			Logger::Error("configstrings: no memory free within reach of the image, so effects stay at 255\n");
+			return;
+		}
+
+		std::int32_t operands[std::size(effectTableSites)]{};
+
+		for (std::size_t i = 0; i < std::size(effectTableSites); ++i)
+		{
+			const std::int64_t encoded = EncodeEffectSite(effectTableSites[i], reinterpret_cast<std::uintptr_t>(table));
+
+			if (encoded < INT32_MIN || encoded > INT32_MAX)
+			{
+				VirtualFree(table, 0, MEM_RELEASE);
+				Logger::Error("configstrings: the effect table is out of reach of 0x{:X}, so effects stay at 255\n", effectTableSites[i].address);
+				return;
+			}
+
+			operands[i] = static_cast<std::int32_t>(encoded);
+		}
+
+		bool isSeated = effectIndexHook.Initialize(GScr_LoadFx_EffectIndexCall, reinterpret_cast<void*>(G_EffectIndex_Hook), HOOK_CALL)
+			->Install()->IsInstalled();
+
+		isSeated = registerEffectsHook.Initialize(CG_RegisterGraphics_SmokeEffectCall, reinterpret_cast<void*>(CG_RegisterEffects_Hook), HOOK_CALL)
+			->Install()->IsInstalled() && isSeated;
+
+		if (!isSeated)
+		{
+			effectIndexHook.Uninstall();
+			registerEffectsHook.Uninstall();
+			VirtualFree(table, 0, MEM_RELEASE);
+			Logger::Error("configstrings: could not seat the effect hooks, so effects stay at 255\n");
+			return;
+		}
+
+		std::memcpy(table, reinterpret_cast<const void*>(baseTable), BASE_EFFECT_LIMIT * sizeof(void*));
+		clientEffects = table;
+
+		effectIndexHook.Quick();
+		registerEffectsHook.Quick();
+
+		for (std::size_t i = 0; i < std::size(effectTableSites); ++i)
+		{
+			Utils::Hook::Set<std::int32_t>(effectTableSites[i].address + effectTableSites[i].operandOffset, operands[i]);
+		}
+
+		for (const EffectValueSite& site : effectValueSites)
+		{
+			Utils::Hook::Set<std::int32_t>(site.address + site.operandOffset, site.value);
+		}
+
+		for (const std::uintptr_t store : effectIdByteStores)
+		{
+			Utils::Hook::Set<std::uint32_t>(store, effectIdStore);
+		}
+
+		for (const std::uintptr_t field : effectIdFields)
+		{
+			Utils::Hook::Set<std::uint32_t>(field + 16, effectIndexBits);
+		}
+	}
+
 	bool ConfigStrings::HasRaisedTables()
 	{
 		return isClientTableRaised && serverConfigStrings != nullptr;
@@ -818,5 +1093,6 @@ namespace Components
 		PatchServerModelConfigStrings();
 		PatchDevDvarConfigStrings();
 		PatchScriptModelAnims();
+		PatchEffects();
 	}
 }

@@ -7,7 +7,10 @@ namespace Components
 	public:
 		static constexpr int DEV_DVAR_CONFIGSTRINGS_CAPACITY = 512;
 		static constexpr int SCRIPT_MODEL_ANIM_LIMIT = 1024;
-		static constexpr int MAX_CONFIGSTRINGS = 13083 + 1 + DEV_DVAR_CONFIGSTRINGS_CAPACITY * 2 + SCRIPT_MODEL_ANIM_LIMIT;
+		static constexpr int BASE_EFFECT_LIMIT = 256;
+		// playFxOnTag sends the effect id as three digits, so 999 is the highest id it can carry.
+		static constexpr int EFFECT_LIMIT = 1000;
+		static constexpr int MAX_CONFIGSTRINGS = 13083 + 1 + DEV_DVAR_CONFIGSTRINGS_CAPACITY * 2 + SCRIPT_MODEL_ANIM_LIMIT + EFFECT_LIMIT - BASE_EFFECT_LIMIT;
 
 		ConfigStrings();
 
@@ -38,5 +41,9 @@ namespace Components
 
 		static void PatchScriptModelAnims();
 		static int G_FindScriptModelAnimIndex(const char* name, int start, int max, int create, const char* errorName);
+
+		static void PatchEffects();
+		static int G_EffectIndex_Hook(const char* name);
+		static void* CG_RegisterEffects_Hook(const char* name);
 	};
 }

@@ -4,6 +4,7 @@
 #include "Script.hpp"
 #include "../Events.hpp"
 #include "../Logger.hpp"
+#include "../Scheduler.hpp"
 
 namespace Components::GSC
 {
@@ -47,10 +48,39 @@ namespace Components::GSC
 
 		coreRoot = coreRoot / "zw3" / "core";
 
-		std::error_code error;
-		std::filesystem::create_directories(coreRoot / Game::SCRIPTDATA_DIR, error);
+		// Once per root: this runs for every script file call, some of them on every kill.
+		static std::filesystem::path createdRoot;
+		if (createdRoot != coreRoot)
+		{
+			std::error_code error;
+			std::filesystem::create_directories(coreRoot / Game::SCRIPTDATA_DIR, error);
+			createdRoot = coreRoot;
+		}
 
 		return coreRoot / spath;
+	}
+
+	// A "write" goes to a temporary file that then replaces the old one, so whoever reads the
+	// file meanwhile (the client's profile, another instance) sees the old or the new text,
+	// never half of it.
+	static void WriteScriptFile(const std::string& dest, const std::string& data, const bool append)
+	{
+		if (append)
+		{
+			Utils::IO::WriteFile(dest, data, true);
+			return;
+		}
+
+		const auto temporary = dest + ".tmp";
+		if (Utils::IO::WriteFile(temporary, data, false)
+			&& MoveFileExA(temporary.data(), dest.data(), MOVEFILE_REPLACE_EXISTING))
+		{
+			return;
+		}
+
+		// A reader holding the file open blocks the replace; write it in place then.
+		DeleteFileA(temporary.data());
+		Utils::IO::WriteFile(dest, data, false);
 	}
 
 	void IO::GScr_OpenFile()
@@ -79,6 +109,7 @@ namespace Components::GSC
 		}
 
 		const auto dest = BuildPath(filepath);
+		Utils::FileWorker::Drain();
 
 		_set_errno(0);
 		const auto result = fopen_s(&openScriptIOFileHandle, dest.string().data(), "r");
@@ -149,9 +180,14 @@ namespace Components::GSC
 				mode = "write";
 			}
 
+			// Scripts write rank, stats and challenge files on kills and every half second
+			// while experience comes in. On the main thread a busy disk froze the game for a
+			// second or more, so the write runs on the file worker; reads drain it first.
 			const auto append = mode == "append"s;
-			const auto dest = BuildPath(filepath);
-			Utils::IO::WriteFile(dest.string(), text, append);
+			Utils::FileWorker::Post([dest = BuildPath(filepath).string(), data = std::string(text), append]
+			{
+				WriteScriptFile(dest, data, append);
+			});
 		});
 
 		Script::AddFunction("FileRead", []
@@ -164,6 +200,7 @@ namespace Components::GSC
 			}
 
 			const auto dest = BuildPath(filepath);
+			Utils::FileWorker::Drain();
 
 			std::string file;
 
@@ -187,6 +224,7 @@ namespace Components::GSC
 			}
 
 			const auto dest = BuildPath(filepath);
+			Utils::FileWorker::Drain();
 			Game::Scr_AddBool(Utils::IO::FileExists(dest.string()));
 		});
 
@@ -200,6 +238,7 @@ namespace Components::GSC
 			}
 
 			const auto dest = BuildPath(filepath);
+			Utils::FileWorker::Drain();
 			Game::Scr_AddBool(Utils::IO::RemoveFile(dest.string()));
 		});
 
@@ -215,6 +254,7 @@ namespace Components::GSC
 
 			const auto from = BuildPath(filepath);
 			const auto to = BuildPath(destpath);
+			Utils::FileWorker::Drain();
 
 			std::error_code err;
 			std::filesystem::rename(from, to, err);
@@ -241,6 +281,7 @@ namespace Components::GSC
 
 			const auto from = BuildPath(filepath);
 			const auto to = BuildPath(destpath);
+			Utils::FileWorker::Drain();
 
 			std::error_code err;
 			std::filesystem::copy(from, to, err);
@@ -290,6 +331,13 @@ namespace Components::GSC
 		openScriptIOFileHandle = nullptr;
 
 		AddScriptFunctions();
+
+		// Script files and the console log the file worker still holds go to disk before the
+		// process ends.
+		Scheduler::OnShutdown([]
+		{
+			Utils::FileWorker::Drain(std::chrono::seconds(10));
+		});
 
 		const bool isOpenFileIntact = Utils::Hook::Get<std::uintptr_t>(openFileEntry + 8) == Utils::Hook::Rebase(emptyBuiltin);
 		const bool isCloseFileIntact = Utils::Hook::Get<std::uintptr_t>(closeFileEntry + 8) == Utils::Hook::Rebase(emptyBuiltin);

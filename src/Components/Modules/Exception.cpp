@@ -290,6 +290,10 @@ namespace Components
 			}
 		}
 
+		// The log and script files still queued on the file worker, so the log shows what
+		// led up to the crash. Bounded: the worker may be what crashed or be stuck on the disk.
+		Utils::FileWorker::Drain(std::chrono::seconds(2));
+
 		std::string dumpPath;
 		const bool wroteDump = WriteMiniDump(exceptionInfo, dumpPath);
 

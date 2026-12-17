@@ -98,6 +98,7 @@ using namespace std::literals;
 #include "Utils/Cryptography.hpp"
 #include "Utils/CSV.hpp"
 #include "Utils/Entities.hpp"
+#include "Utils/FileWorker.hpp"
 #include "Utils/Hooking.hpp"
 #include "Utils/Huffman.hpp"
 #include "Utils/Utils.hpp"

@@ -44,6 +44,7 @@ namespace Components
 
 	Dvar::Var Theatre::cl_autoRecord;
 	Dvar::Var Theatre::cl_demosKeep;
+	Dvar::Var Theatre::cl_autoRecordReset;
 
 	char Theatre::baselineSnapshot[131072] = { 0 };
 	int Theatre::baselineSnapshotMsgLen;
@@ -642,9 +643,22 @@ namespace Components
 
 		Events::OnDvarInit([]
 		{
-			cl_autoRecord = Dvar::Register("cl_autoRecord", true, Game::DVAR_ARCHIVE, "Automatically record games");
+			// Off by default: the engine writes every packet into the demo file on the main thread, and
+			// a slow disk then stalls the game for seconds.
+			cl_autoRecord = Dvar::Register("cl_autoRecord", false, Game::DVAR_ARCHIVE, "Automatically record games");
+			cl_autoRecordReset = Dvar::Register("cl_autoRecordReset", 0, 0, 1, Game::DVAR_ARCHIVE, "cl_autoRecord was set back to its new default once");
 			cl_demosKeep = Dvar::Register("cl_demosKeep", 100, 1, 999, Game::DVAR_ARCHIVE, "How many demos to keep with autorecord");
 		});
+
+		// Every config already holds "seta cl_autoRecord 1", written while 1 was the default, so the
+		// new default alone would never reach an existing player. Set it back once after the config
+		// ran; a player who turns it on again keeps it.
+		Scheduler::Once([]
+		{
+			if (!cl_autoRecordReset.IsValid() || !cl_autoRecord.IsValid() || cl_autoRecordReset.Get<int>() != 0) return;
+			cl_autoRecord.Set(false);
+			cl_autoRecordReset.Set(1);
+		}, Scheduler::Pipeline::MAIN);
 
 		UIScript::Add("loadDemos", LoadDemos);
 		UIScript::Add("launchDemo", PlayDemo);

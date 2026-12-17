@@ -1368,10 +1368,12 @@ namespace Components
 		{
 			Utils::Hook::Nop(MainWndProc_ExecutionStateCall, 6);
 
+			// This only resets the display's idle timer, so every few seconds is plenty. Called
+			// every rendered frame it sometimes blocked the frame for up to 250 ms.
 			Scheduler::Loop([]
 			{
 				SetThreadExecutionState(ES_DISPLAY_REQUIRED);
-			}, Scheduler::Pipeline::RENDERER);
+			}, Scheduler::Pipeline::ASYNC, std::chrono::seconds(10));
 		}
 		else
 		{

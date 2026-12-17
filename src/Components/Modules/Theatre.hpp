@@ -32,6 +32,7 @@ namespace Components
 
 		static Dvar::Var cl_autoRecord;
 		static Dvar::Var cl_demosKeep;
+		static Dvar::Var cl_autoRecordReset;
 
 		static char baselineSnapshot[131072];
 		static int baselineSnapshotMsgLen;

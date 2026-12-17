@@ -41,6 +41,12 @@ namespace Components
 	constexpr std::uintptr_t DB_BeginRecoverLostDevice = 0x14012CF30;
 	constexpr std::uintptr_t DB_EndRecoverLostDevice = 0x14012D1B0;
 
+	// R_RecoverLostDevice's per-image reload ends in Com_Error(ERR_DROP) for
+	// an image without a texture that it cannot load from disk.
+	constexpr std::uintptr_t R_ReloadLostImage_NoFileJump = 0x140037E87;
+	constexpr std::uintptr_t R_ReloadLostImage_NoWayJump = 0x140037EA1;
+	constexpr std::uintptr_t Com_Error = 0x1401F38F0;
+
 	constexpr std::uintptr_t CL_Vid_Restart_f_ShutdownCall = 0x1400FDCCC;
 	constexpr std::uintptr_t CL_Vid_Restart_f_InitRendererCall = 0x1400FDE77;
 	constexpr std::uintptr_t R_Shutdown = 0x140032C10;
@@ -100,7 +106,7 @@ namespace Components
 	Dvar::Var Renderer::r_forceTechnique;
 	Dvar::Var Renderer::r_listSamplers;
 
-	static Utils::Hook hooks[5];
+	static Utils::Hook hooks[7];
 
 	void Renderer::BackendFrameHandler()
 	{
@@ -277,6 +283,32 @@ namespace Components
 		}
 	}
 
+	// An image a zone names whose file never loaded has no texture before the
+	// device is lost either, and the engine drops with Com_Error when it cannot
+	// reload it. That error leaves R_RecoverLostDevice between
+	// DB_BeginRecoverLostDevice and DB_EndRecoverLostDevice: the database stays
+	// flagged as recovering, the next zone load waits for that flag forever and
+	// the next vid_restart (switching out of full screen) deadlocks on it. The
+	// image stays without a texture, as it was, and recovery runs to its end.
+	static void R_ReloadLostImage_Error_Hk(int, const char* format, const char* name)
+	{
+		static std::mutex reportedMutex;
+		static std::unordered_set<std::string> reported;
+
+		const std::string imageName = name ? name : "";
+
+		{
+			std::lock_guard lock(reportedMutex);
+
+			if (!reported.insert(imageName).second)
+			{
+				return;
+			}
+		}
+
+		Logger::Warning("renderer: {}, it stays without a texture as before the device was lost\n", Utils::String::VA(format, imageName.data()));
+	}
+
 	void Renderer::R_Shutdown_Hk(int destroyWindow)
 	{
 		PreVidRestart();
@@ -334,7 +366,9 @@ namespace Components
 			&& Utils::Hook::BranchesTo(R_RecoverLostDevice_BeginCall, DB_BeginRecoverLostDevice, false)
 			&& Utils::Hook::BranchesTo(R_RecoverLostDevice_EndCall, DB_EndRecoverLostDevice, false)
 			&& Utils::Hook::BranchesTo(CL_Vid_Restart_f_ShutdownCall, R_Shutdown, false)
-			&& Utils::Hook::BranchesTo(CL_Vid_Restart_f_InitRendererCall, CL_InitRenderer, false);
+			&& Utils::Hook::BranchesTo(CL_Vid_Restart_f_InitRendererCall, CL_InitRenderer, false)
+			&& Utils::Hook::BranchesTo(R_ReloadLostImage_NoFileJump, Com_Error, true)
+			&& Utils::Hook::BranchesTo(R_ReloadLostImage_NoWayJump, Com_Error, true);
 
 		if (!isExpected)
 		{
@@ -349,6 +383,8 @@ namespace Components
 		isSeated = hooks[2].Initialize(R_RecoverLostDevice_EndCall, reinterpret_cast<void*>(DB_EndRecoverLostDevice_Hk), HOOK_CALL)->Install()->IsInstalled() && isSeated;
 		isSeated = hooks[3].Initialize(CL_Vid_Restart_f_ShutdownCall, reinterpret_cast<void*>(R_Shutdown_Hk), HOOK_CALL)->Install()->IsInstalled() && isSeated;
 		isSeated = hooks[4].Initialize(CL_Vid_Restart_f_InitRendererCall, reinterpret_cast<void*>(CL_InitRenderer_Hk), HOOK_CALL)->Install()->IsInstalled() && isSeated;
+		isSeated = hooks[5].Initialize(R_ReloadLostImage_NoFileJump, reinterpret_cast<void*>(R_ReloadLostImage_Error_Hk), HOOK_JUMP)->Install()->IsInstalled() && isSeated;
+		isSeated = hooks[6].Initialize(R_ReloadLostImage_NoWayJump, reinterpret_cast<void*>(R_ReloadLostImage_Error_Hk), HOOK_JUMP)->Install()->IsInstalled() && isSeated;
 
 		if (!isSeated)
 		{

@@ -234,7 +234,9 @@ namespace Components
 			Game::Dvar_SetInt(r_displayMode, displayMode);
 		}
 
-		const int displayMode = r_displayMode->current.integer;
+		// r_displayMode is latched: a mode set during a renderer restart
+		// waits in its latched value, which is the one the window gets.
+		const int displayMode = (r_displayMode->flags & Game::DVAR_LATCH) ? r_displayMode->latched.integer : r_displayMode->current.integer;
 
 		mirroredFullscreen = displayMode == displayModeFullscreen;
 		mirroredNoBorder = displayMode == displayModeNoBorder || (displayMode == displayModeFullscreen && isNoBorder);
@@ -242,6 +244,19 @@ namespace Components
 
 		r_fullscreen.Set(mirroredFullscreen);
 		r_noborder.Set(mirroredNoBorder);
+	}
+
+	// The options menu sets r_fullscreen and r_noborder; r_displayMode follows
+	// them only when the renderer restarts. True while they differ from the
+	// mode the renderer runs in, so Apply knows a vid_restart is due.
+	bool Window::HasPendingDisplayMode()
+	{
+		if (!hasMirroredDisplayMode || !r_fullscreen.IsValid() || !r_noborder.IsValid())
+		{
+			return false;
+		}
+
+		return r_fullscreen.Get<bool>() != mirroredFullscreen || r_noborder.Get<bool>() != mirroredNoBorder;
 	}
 
 	bool Window::IsLoadingScreenMovable()
@@ -638,6 +653,17 @@ namespace Components
 			r_fullscreen = Dvar::Register("r_fullscreen", false, Game::DVAR_NONE, "Display game full screen");
 			r_noborder = Dvar::Register("r_noborder", false, Game::DVAR_NONE, "Do not use a border in windowed mode");
 		});
+
+		// The renderer enumerates its display modes before r_fullscreen and
+		// r_noborder exist, so the first mirror of r_displayMode happens here:
+		// the options menu reads them, and Apply compares against them.
+		Scheduler::Loop([]
+		{
+			if (!hasMirroredDisplayMode)
+			{
+				ApplyDisplayModeDvars();
+			}
+		}, Scheduler::Pipeline::MAIN);
 
 		Scheduler::Loop([]
 		{

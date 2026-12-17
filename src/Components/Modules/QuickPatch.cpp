@@ -842,8 +842,15 @@ namespace Components
 	// vid_restart there reloads the whole front end for nothing.
 	static void CL_Snd_Restart_f_Hk()
 	{
-		bool pendingVideo = false;
-		reinterpret_cast<void(*)(void(*)(Game::dvar_t*, void*), void*)>(Utils::Hook::Rebase(Dvar_ForEach))(FindPendingVideoLatch, &pendingVideo);
+		// Full screen and the window border are not latched: Apply changes
+		// r_fullscreen and r_noborder, and only a renderer restart turns them
+		// into r_displayMode.
+		bool pendingVideo = Window::HasPendingDisplayMode();
+
+		if (!pendingVideo)
+		{
+			reinterpret_cast<void(*)(void(*)(Game::dvar_t*, void*), void*)>(Utils::Hook::Rebase(Dvar_ForEach))(FindPendingVideoLatch, &pendingVideo);
+		}
 
 		reinterpret_cast<void(*)()>(Utils::Hook::Rebase(CL_Snd_Restart_f))();
 

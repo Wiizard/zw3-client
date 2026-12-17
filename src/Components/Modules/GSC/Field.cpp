@@ -1,6 +1,7 @@
 #include "STDInclude.hpp"
 
 #include "Field.hpp"
+#include "Bo2MapKeys.hpp"
 #include "../Logger.hpp"
 #include "../Network.hpp"
 
@@ -21,6 +22,74 @@ namespace Components::GSC
 	constexpr std::uintptr_t Scr_GetEntityField = 0x1401A9A90;
 
 	static Utils::Hook hooks[4];
+
+	constexpr std::uintptr_t Scr_AddFields_FindRawFileCall = 0x140225527;
+	constexpr std::uintptr_t DB_FindXAssetHeader = 0x14012D6D0;
+
+	static Utils::Hook mapKeysHook;
+
+	// A map entity keeps a key only when the engine's key list names it, and that list is
+	// radiant/keys.txt from the zones. MW2's list lacks the keys converted zombie maps carry, such as
+	// zombie_cost on a door's trigger, so they vanished at spawn and scripts fell back to defaults.
+	// The list is handed on with the Black Ops 2 keys it lacks appended; a name twice is a fatal error
+	// in the engine, so only missing ones go in.
+	static void* Scr_AddFields_FindRawFileStub(const unsigned int type, const char* name)
+	{
+		auto* const header = Game::DB_FindXAssetHeader(type, name);
+		if (!header || Game::DB_IsXAssetDefault(type, name))
+		{
+			return header;
+		}
+
+		const auto length = Game::DB_GetRawFileLen(header);
+		std::string text(static_cast<std::size_t>(length), '\0');
+		Game::DB_GetRawBuffer(header, text.data(), length);
+		text.resize(std::strlen(text.data()));
+
+		const auto readKeys = [](std::string_view list, const auto& onKey)
+		{
+			while (!list.empty())
+			{
+				const auto end = list.find('\n');
+				auto line = list.substr(0, end);
+				list = end == std::string_view::npos ? std::string_view{} : list.substr(end + 1);
+
+				line = line.substr(0, line.find("//"));
+				std::string type, key, extra;
+				std::istringstream words{ std::string(line) };
+				if (words >> type >> key && !(words >> extra))
+				{
+					onKey(Utils::String::ToLower(type), Utils::String::ToLower(key));
+				}
+			}
+		};
+
+		std::unordered_set<std::string> known;
+		readKeys(text, [&known](const std::string&, const std::string& key) { known.insert(key); });
+
+		auto added = 0;
+		text += "\n";
+		readKeys(bo2MapKeys, [&](const std::string& type, const std::string& key)
+		{
+			if (known.insert(key).second)
+			{
+				text += type + " " + key + "\n";
+				++added;
+			}
+		});
+
+		static std::string merged;
+		static Game::RawFile rawFile;
+		merged = std::move(text);
+		rawFile = {};
+		rawFile.name = static_cast<Game::RawFile*>(header)->name;
+		rawFile.compressedLen = 0;
+		rawFile.len = static_cast<int>(merged.size());
+		rawFile.buffer = merged.c_str();
+
+		Logger::Debug("field: {} map keys added to {}", added, name);
+		return &rawFile;
+	}
 
 	void Field::AddEntityField(const char* name, const ScriptCallbackEnt& setter, const ScriptCallbackEnt& getter)
 	{
@@ -281,6 +350,17 @@ namespace Components::GSC
 
 	Field::Field()
 	{
+		// Independent of the field hooks below, which may leave early.
+		if (Utils::Hook::BranchesTo(Scr_AddFields_FindRawFileCall, DB_FindXAssetHeader, HOOK_CALL)
+			&& mapKeysHook.Initialize(Scr_AddFields_FindRawFileCall, reinterpret_cast<void*>(Scr_AddFields_FindRawFileStub), HOOK_CALL)->Install()->IsInstalled())
+		{
+			mapKeysHook.Quick();
+		}
+		else
+		{
+			Logger::Error("field: Scr_AddFields no longer reads the key list at 0x{:X}, map entities keep only MW2's keys\n", Scr_AddFields_FindRawFileCall);
+		}
+
 		struct HookSite
 		{
 			std::uintptr_t site;

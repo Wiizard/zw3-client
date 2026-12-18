@@ -82,6 +82,21 @@ namespace Components
 
 	static Utils::Hook grabbedHooks[std::size(WeaponEntCanBeGrabbedCalls)];
 
+	// The converter writes a hold fire time into BO2's "Charge Shot" weapons. The engine itself only
+	// reads that time for grenades.
+	static bool IsChargeShotWeapon(const unsigned int weapon)
+	{
+		if (!weapon)
+		{
+			return false;
+		}
+
+		const auto* def = Game::BG_GetWeaponDef(weapon);
+
+		return def && def->weapType == Game::WEAPTYPE_PROJECTILE && def->fireType == Game::WEAPON_FIRETYPE_SINGLESHOT
+			&& def->iHoldFireTime > 0;
+	}
+
 	void Weapon::PM_Weapon_Stub(Game::pmove_s* pm, void* pml)
 	{
 		if (bg_disableDoubleTaps.IsValid() && bg_disableDoubleTaps.Get<bool>() && pm && pm->ps)
@@ -103,7 +118,25 @@ namespace Components
 			}
 		}
 
+		// BO2's charge shots: the weapon fires when the trigger is released, not when it is pulled.
+		// How long it was held is up to the scripts (AttackButtonPressed reads the real button).
+		const bool isCharging = pm && pm->ps && IsChargeShotWeapon(pm->ps->weapCommon.weapon);
+		const int attack = isCharging ? (pm->cmd.buttons & Game::CMD_BUTTON_ATTACK) : 0;
+
+		if (isCharging)
+		{
+			const bool isReleased = !attack && (pm->oldcmd.buttons & Game::CMD_BUTTON_ATTACK);
+
+			pm->cmd.buttons &= ~Game::CMD_BUTTON_ATTACK;
+			pm->cmd.buttons |= isReleased ? Game::CMD_BUTTON_ATTACK : 0;
+		}
+
 		reinterpret_cast<void(*)(Game::pmove_s*, void*)>(Utils::Hook::Rebase(PM_Weapon))(pm, pml);
+
+		if (isCharging)
+		{
+			pm->cmd.buttons = (pm->cmd.buttons & ~Game::CMD_BUTTON_ATTACK) | attack;
+		}
 	}
 
 	void* Weapon::LoadNoneWeaponHook()
@@ -1750,7 +1783,7 @@ namespace Components
 				hook.Uninstall();
 			}
 
-			Logger::Error("weapon: could not hook PmoveSingle's PM_Weapon calls, bg_disableDoubleTaps does nothing\n");
+			Logger::Error("weapon: could not hook PmoveSingle's PM_Weapon calls, bg_disableDoubleTaps and charge shots do nothing\n");
 		}
 
 		const bool isSelectExpected = Utils::Hook::BranchesTo(CG_SelectWeaponIndex_GetDefCall, BG_GetWeaponDef, HOOK_CALL)

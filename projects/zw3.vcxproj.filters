@@ -489,6 +489,12 @@
     <ClInclude Include="..\src\Components\Modules\GSC\ScriptExtension.hpp">
       <Filter>Components\Modules\GSC</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\GSC\PathGraph.hpp">
+      <Filter>Components\Modules\GSC</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\GSC\Pathfinding.hpp">
+      <Filter>Components\Modules\GSC</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\Components\Modules\GSC\ScriptModelAnim.hpp">
       <Filter>Components\Modules\GSC</Filter>
     </ClInclude>
@@ -1624,6 +1630,9 @@
       <Filter>Components\Modules\GSC</Filter>
     </ClCompile>
     <ClCompile Include="..\src\Components\Modules\GSC\ScriptExtension.cpp">
+      <Filter>Components\Modules\GSC</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\Components\Modules\GSC\Pathfinding.cpp">
       <Filter>Components\Modules\GSC</Filter>
     </ClCompile>
     <ClCompile Include="..\src\Components\Modules\GSC\ScriptModelAnim.cpp">

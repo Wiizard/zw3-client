@@ -273,6 +273,8 @@
     <ClInclude Include="..\src\Components\Modules\GSC\Script.hpp" />
     <ClInclude Include="..\src\Components\Modules\GSC\ScriptError.hpp" />
     <ClInclude Include="..\src\Components\Modules\GSC\ScriptExtension.hpp" />
+    <ClInclude Include="..\src\Components\Modules\GSC\PathGraph.hpp" />
+    <ClInclude Include="..\src\Components\Modules\GSC\Pathfinding.hpp" />
     <ClInclude Include="..\src\Components\Modules\GSC\ScriptModelAnim.hpp" />
     <ClInclude Include="..\src\Components\Modules\GSC\ScriptPatches.hpp" />
     <ClInclude Include="..\src\Components\Modules\GSC\ScriptStorage.hpp" />
@@ -777,6 +779,7 @@
     <ClCompile Include="..\src\Components\Modules\GSC\Script.cpp" />
     <ClCompile Include="..\src\Components\Modules\GSC\ScriptError.cpp" />
     <ClCompile Include="..\src\Components\Modules\GSC\ScriptExtension.cpp" />
+    <ClCompile Include="..\src\Components\Modules\GSC\Pathfinding.cpp" />
     <ClCompile Include="..\src\Components\Modules\GSC\ScriptModelAnim.cpp" />
     <ClCompile Include="..\src\Components\Modules\GSC\ScriptPatches.cpp" />
     <ClCompile Include="..\src\Components\Modules\GSC\ScriptStorage.cpp" />

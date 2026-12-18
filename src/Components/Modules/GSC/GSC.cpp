@@ -5,6 +5,7 @@
 #include "Field.hpp"
 #include "Int64.hpp"
 #include "IO.hpp"
+#include "Pathfinding.hpp"
 #include "Script.hpp"
 #include "ScriptError.hpp"
 #include "ScriptModelAnim.hpp"
@@ -22,6 +23,7 @@ namespace Components::GSC
 		Loader::Register(new Field());
 		Loader::Register(new Int64());
 		Loader::Register(new IO());
+		Loader::Register(new Pathfinding());
 		Loader::Register(new Script());
 		Loader::Register(new ScriptError());
 		Loader::Register(new ScriptExtension());

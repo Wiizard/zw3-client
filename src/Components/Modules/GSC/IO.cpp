@@ -161,6 +161,37 @@ namespace Components::GSC
 		openScriptIOFileHandle = nullptr;
 	}
 
+	constexpr int maxReadLength = (1 << 16) - 1;
+
+	static std::string CutPiece(const std::string& text, const std::size_t offset, const std::size_t maxLength, const std::string& separator)
+	{
+		if (offset >= text.size())
+		{
+			return {};
+		}
+
+		auto length = std::min(maxLength, text.size() - offset);
+
+		if (!separator.empty() && offset + length < text.size())
+		{
+			const auto cut = length >= separator.size() ? text.rfind(separator, offset + length - separator.size()) : std::string::npos;
+
+			if (cut != std::string::npos && cut >= offset)
+			{
+				length = cut + separator.size() - offset;
+			}
+			else
+			{
+				// A record longer than the piece comes whole, never cut in two
+				const auto next = text.find(separator, offset);
+				length = (next == std::string::npos ? text.size() : next + separator.size()) - offset;
+			}
+		}
+
+		// One script string holds no more than this
+		return text.substr(offset, std::min<std::size_t>(length, maxReadLength));
+	}
+
 	void IO::AddScriptFunctions()
 	{
 		Script::AddFunction("FileWrite", []
@@ -199,18 +230,51 @@ namespace Components::GSC
 				return;
 			}
 
-			const auto dest = BuildPath(filepath);
+			const auto dest = BuildPath(filepath).string();
+
+			// FileRead(path, offset, length[, separator]) returns a piece of the file: at most
+			// length characters from offset on, cut after the last separator in them when the file
+			// goes on. Script strings share 768 KiB of engine memory that many small strings split
+			// up, so a whole 60 KB waypoint file may not find room there, but small pieces do.
+			if (Game::Scr_GetNumParam() >= 3)
+			{
+				const auto offset = static_cast<std::size_t>(std::max(Game::Scr_GetInt(1), 0));
+				const auto maxLength = static_cast<std::size_t>(std::clamp(Game::Scr_GetInt(2), 0, maxReadLength));
+				const std::string separator = Game::Scr_GetNumParam() >= 4 ? Game::Scr_GetString(3) : "";
+
+				// A file comes in hundreds of pieces: offset 0 reads it, the rest come from that copy
+				static std::string pieceFile;
+				static std::string pieceText;
+
+				if (offset == 0 || pieceFile != dest)
+				{
+					Utils::FileWorker::Drain();
+					pieceFile.clear();
+
+					if (!Utils::IO::ReadFile(dest, &pieceText))
+					{
+						Logger::Error("FileRead: file '{}' not found!\n", dest);
+						return;
+					}
+
+					pieceFile = dest;
+				}
+
+				Game::Scr_AddString(CutPiece(pieceText, offset, maxLength, separator).data());
+				return;
+			}
+
 			Utils::FileWorker::Drain();
 
 			std::string file;
 
-			if (!Utils::IO::ReadFile(dest.string(), &file))
+			if (!Utils::IO::ReadFile(dest, &file))
 			{
-				Logger::Error("FileRead: file '{}' not found!\n", dest.string());
+				Logger::Error("FileRead: file '{}' not found!\n", dest);
 				return;
 			}
 
-			file = file.substr(0, (1 << 16) - 1);
+			file = file.substr(0, maxReadLength);
 			Game::Scr_AddString(file.data());
 		});
 

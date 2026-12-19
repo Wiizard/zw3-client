@@ -352,7 +352,7 @@ namespace Components
 			const auto& cent = entities[i];
 			const auto& es = cent.nextState;
 
-			if (!cent.nextValid || !es.solid || es.solid == brushSolid || (es.eType != Game::ET_GENERAL && es.eType != Game::ET_SCRIPTMOVER))
+			if (!(cent.flags & Game::CENT_NEXT_VALID) || !es.solid || es.solid == brushSolid || (es.eType != Game::ET_GENERAL && es.eType != Game::ET_SCRIPTMOVER))
 			{
 				continue;
 			}

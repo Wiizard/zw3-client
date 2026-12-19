@@ -551,7 +551,7 @@ namespace Components
 
 			const auto& cent = entities[entNum];
 
-			if (!cent.nextValid)
+			if (!(cent.flags & Game::CENT_NEXT_VALID))
 			{
 				visibility.erase(entNum);
 				continue;

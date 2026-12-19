@@ -228,7 +228,7 @@ namespace Components
 			const auto& cent = entities[i];
 			const auto& es = cent.nextState;
 
-			if (!cent.nextValid || !es.solid || es.eType == Game::ET_PLAYER)
+			if (!(cent.flags & Game::CENT_NEXT_VALID) || !es.solid || es.eType == Game::ET_PLAYER)
 			{
 				continue;
 			}

@@ -2178,19 +2178,25 @@ namespace Game
 	AssertOffset(cpose_t, angles, 0x2C);
 	static_assert(offsetof(cpose_t, turret.playerUsing) == 0x54);
 
+	enum centityFlags_t
+	{
+		// In the current snapshot. The renderer's bits next to it outlive the entity's removal.
+		CENT_NEXT_VALID = 1 << 0,
+	};
+
 	struct centity_s
 	{
 		cpose_t pose;
 		LerpEntityState prevState;
 		entityState_s nextState;
-		char nextValid;
-		char pad0[0x220 - 0x1E9];
+		unsigned int flags;
+		char pad0[0x220 - 0x1EC];
 	};
 
 	AssertSize(centity_s, 0x220);
 	AssertOffset(centity_s, prevState, 0x78);
 	AssertOffset(centity_s, nextState, 0xE8);
-	AssertOffset(centity_s, nextValid, 0x1E8);
+	AssertOffset(centity_s, flags, 0x1E8);
 
 	enum pmtype_t
 	{

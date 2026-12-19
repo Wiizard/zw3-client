@@ -425,7 +425,7 @@ namespace Components
 
 				if (!rumbleInfo->broadcast)
 				{
-					if ((entity->nextValid & 1) == 0)
+					if (!(entity->flags & Game::CENT_NEXT_VALID))
 					{
 						return;
 					}
@@ -867,7 +867,7 @@ namespace Components
 			{
 				const auto* entity = Game::CG_GetEntity(localClientNum, ar->source.entityNum);
 
-				if (!entity->nextValid)
+				if (!(entity->flags & Game::CENT_NEXT_VALID))
 				{
 					InvalidateActiveRumble(ar);
 				}

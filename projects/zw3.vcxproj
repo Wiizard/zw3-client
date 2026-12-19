@@ -315,6 +315,8 @@
     <ClInclude Include="..\src\Components\Modules\RawFiles.hpp" />
     <ClInclude Include="..\src\Components\Modules\RawMouse.hpp" />
     <ClInclude Include="..\src\Components\Modules\Renderer.hpp" />
+    <ClInclude Include="..\src\Components\Modules\ReviveFx.hpp" />
+    <ClInclude Include="..\src\Components\Modules\ReviveFxShaders.hpp" />
     <ClInclude Include="..\src\Components\Modules\Rumble.hpp" />
     <ClInclude Include="..\src\Components\Modules\SPLoadscreens.hpp" />
     <ClInclude Include="..\src\Components\Modules\Scheduler.hpp" />
@@ -818,6 +820,7 @@
     <ClCompile Include="..\src\Components\Modules\RawFiles.cpp" />
     <ClCompile Include="..\src\Components\Modules\RawMouse.cpp" />
     <ClCompile Include="..\src\Components\Modules\Renderer.cpp" />
+    <ClCompile Include="..\src\Components\Modules\ReviveFx.cpp" />
     <ClCompile Include="..\src\Components\Modules\Rumble.cpp" />
     <ClCompile Include="..\src\Components\Modules\SPLoadscreens.cpp" />
     <ClCompile Include="..\src\Components\Modules\Scheduler.cpp" />

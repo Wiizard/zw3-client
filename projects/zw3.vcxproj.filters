@@ -615,6 +615,12 @@
     <ClInclude Include="..\src\Components\Modules\Renderer.hpp">
       <Filter>Components\Modules</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\ReviveFx.hpp">
+      <Filter>Components\Modules</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\ReviveFxShaders.hpp">
+      <Filter>Components\Modules</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\Components\Modules\Rumble.hpp">
       <Filter>Components\Modules</Filter>
     </ClInclude>
@@ -1747,6 +1753,9 @@
       <Filter>Components\Modules</Filter>
     </ClCompile>
     <ClCompile Include="..\src\Components\Modules\Renderer.cpp">
+      <Filter>Components\Modules</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\Components\Modules\ReviveFx.cpp">
       <Filter>Components\Modules</Filter>
     </ClCompile>
     <ClCompile Include="..\src\Components\Modules\Rumble.cpp">

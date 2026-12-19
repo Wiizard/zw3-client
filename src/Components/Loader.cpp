@@ -71,6 +71,7 @@
 #include "Modules/QuickPatch.hpp"
 #include "Modules/RawFiles.hpp"
 #include "Modules/RawMouse.hpp"
+#include "Modules/ReviveFx.hpp"
 #include "Modules/RCon.hpp"
 #include "Modules/Renderer.hpp"
 #include "Modules/Rumble.hpp"
@@ -217,6 +218,7 @@ namespace Components
 		Register(new Window());
 		Register(new RawMouse());
 		Register(new Renderer());
+		Register(new ReviveFx());
 		Register(new Menu::Backdrop());
 		Register(new Menu::Actors());
 		Register(new SlowMotion());

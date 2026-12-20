@@ -308,7 +308,13 @@ namespace Components
 	constexpr std::uintptr_t Scr_Detach_EntDetachCall = 0x14017A281;
 	constexpr std::uintptr_t G_EntDetach = 0x1401AB090;
 
-	static Utils::Hook hooks[19];
+	constexpr std::uintptr_t SV_SpawnServer_DropTestClientCall = 0x14023B82C;
+	constexpr std::uintptr_t SV_SpawnServer_FreeTestClient = 0x14023B831;
+	constexpr std::uintptr_t SV_DropClient = 0x140237EC0;
+	constexpr std::uintptr_t sv_serverid_value = 0x1422CE688;
+	static const std::uint8_t freeTestClient[] = { 0x89, 0x33 };
+
+	static Utils::Hook hooks[20];
 	static std::array<unsigned short, 5> crewModelIndices{};
 
 	struct SuppressedBotHead
@@ -423,14 +429,44 @@ namespace Components
 		return Utils::Hook::Call<int(Game::gentity_s*, const char*, unsigned int)>(G_EntDetach)(ent, model, tag);
 	}
 
+	// The server id of the map each bot joined, 0 for none.
+	static std::array<int, Game::MAX_CLIENTS> botServerIds{};
+
+	static void RememberBotServer(const int clientNum)
+	{
+		if (CharacterAssignments::IsClientNum(clientNum))
+		{
+			botServerIds[clientNum] = *reinterpret_cast<const int*>(Utils::Hook::Rebase(sv_serverid_value));
+		}
+	}
+
+	// SV_SpawnServer clears the last map's bots after the new map's first script frames.
+	// A bot those frames added stays: dropping it here skips the disconnect callback, so the
+	// scripts would keep a player whose pers array is already freed.
+	static void SV_SpawnServer_DropTestClient_Hk(Game::client_s* client, const char* reason, const bool tellThem)
+	{
+		const auto clientNum = static_cast<int>(client - Game::svs_clients);
+
+		if (CharacterAssignments::IsClientNum(clientNum)
+			&& botServerIds[clientNum] == *reinterpret_cast<const int*>(Utils::Hook::Rebase(sv_serverid_value)))
+		{
+			return;
+		}
+
+		Utils::Hook::Call<void(Game::client_s*, const char*, bool)>(SV_DropClient)(client, reason, tellThem);
+		client->header.state = Game::CS_FREE;
+	}
+
 	void Bots::ClientBegin_Hk(const int clientNum)
 	{
+		RememberBotServer(clientNum);
 		SynchronizeBotIdentity(clientNum, true);
 		Utils::Hook::Call<void(int)>(ClientBegin)(clientNum);
 	}
 
 	void Bots::ClientNotify_Hk(const int clientNum)
 	{
+		RememberBotServer(clientNum);
 		SynchronizeBotIdentity(clientNum, true);
 		Utils::Hook::Call<void(int)>(ClientNotify)(clientNum);
 	}
@@ -1370,6 +1406,7 @@ namespace Components
 			{ Scr_SetModel_SetModelCall, G_SetModel, reinterpret_cast<void*>(SetScriptModel) },
 			{ Scr_Attach_EntAttachCall, G_EntAttach, reinterpret_cast<void*>(AttachCrewBotModel) },
 			{ Scr_Detach_EntDetachCall, G_EntDetach, reinterpret_cast<void*>(DetachCrewBotModel) },
+			{ SV_SpawnServer_DropTestClientCall, SV_DropClient, reinterpret_cast<void*>(SV_SpawnServer_DropTestClient_Hk) },
 		};
 
 		static_assert(std::size(sites) + 2 == std::size(hooks));
@@ -1389,9 +1426,11 @@ namespace Components
 		const bool isBotLoopIntact = Utils::Hook::MatchesBytes(SV_BotUserMove_Begin, botUserMoveBegin, sizeof(botUserMoveBegin))
 			&& Utils::Hook::MatchesBytes(SV_BotUserMove_Next, botUserMoveNext, sizeof(botUserMoveNext));
 
-		if (!isAddTestClientIntact || !isBotLoopIntact)
+		const bool isMapChangeIntact = Utils::Hook::MatchesBytes(SV_SpawnServer_FreeTestClient, freeTestClient, sizeof(freeTestClient));
+
+		if (!isAddTestClientIntact || !isBotLoopIntact || !isMapChangeIntact)
 		{
-			Logger::Error("bots: SV_AddTestClient or the bot loop does not read as expected, bots stay the engine's\n");
+			Logger::Error("bots: SV_AddTestClient, the bot loop or the map change does not read as expected, bots stay the engine's\n");
 			return;
 		}
 
@@ -1431,6 +1470,7 @@ namespace Components
 			hook.Quick();
 		}
 
+		Utils::Hook::Nop(SV_SpawnServer_FreeTestClient, sizeof(freeTestClient));
 		Utils::Hook::PointLeaAt(connectStringLea, connectString);
 
 		Events::OnDvarInit([]

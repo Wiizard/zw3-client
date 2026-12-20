@@ -359,7 +359,9 @@ namespace Components
 
 			const auto box = DecodeSolid(es.solid);
 
-			if (box.halfSize[0] >= minPushHalfSize)
+			// The box of a model that collides with its collmap only bounds it: a player inside it can
+			// stand in free space (in TranZit's bus), and the server pushes nobody out of it.
+			if (box.halfSize[0] >= minPushHalfSize && !CollmapCollision::ClientCollmapModel(&cent))
 			{
 				PushOut(pm->ps, pm->bounds, cent.pose.origin, &box);
 			}

@@ -882,6 +882,13 @@ namespace Components
 	static const std::uint8_t effectIdByteStore[] = { 0x40, 0x0F, 0xB6, 0xD6 };
 	constexpr std::uint32_t effectIdStore = 0x9090F289;
 
+	// playFx (three paths) stores the id in the event's eventParm as "movzx eax, bl", so an id above
+	// 255 played its low byte, another effect of the map: it becomes "mov eax, ebx". eventParm goes
+	// out in 11 bits (netfield bits -93) and CG_EntityEvent reads it whole.
+	constexpr std::uintptr_t playFxEventParmStores[] = { 0x14017EB44, 0x14017EC6B, 0x14017ED0F };
+	static const std::uint8_t playFxEventParmByteStore[] = { 0x0F, 0xB6, 0xC3, 0x89, 0x87, 0xA4, 0x00, 0x00, 0x00 };
+	constexpr std::uint16_t playFxEventParmStore = 0xD889;
+
 	// un1, the effect id, in the ET_FX and ET_LOOP_FX netfield tables.
 	constexpr std::uintptr_t effectIdFields[] = { 0x1403913D8, 0x1403944B0 };
 	constexpr std::uint32_t effectIdFieldOffset = 216;
@@ -972,6 +979,11 @@ namespace Components
 			isExpected = isExpected && Utils::Hook::MatchesBytes(store, effectIdByteStore, sizeof(effectIdByteStore));
 		}
 
+		for (const std::uintptr_t store : playFxEventParmStores)
+		{
+			isExpected = isExpected && Utils::Hook::MatchesBytes(store, playFxEventParmByteStore, sizeof(playFxEventParmByteStore));
+		}
+
 		for (const std::uintptr_t field : effectIdFields)
 		{
 			isExpected = isExpected && Utils::Hook::Get<std::uint32_t>(field + 8) == effectIdFieldOffset
@@ -1042,6 +1054,12 @@ namespace Components
 		for (const std::uintptr_t store : effectIdByteStores)
 		{
 			Utils::Hook::Set<std::uint32_t>(store, effectIdStore);
+		}
+
+		for (const std::uintptr_t store : playFxEventParmStores)
+		{
+			Utils::Hook::Set<std::uint16_t>(store, playFxEventParmStore);
+			Utils::Hook::Set<std::uint8_t>(store + 2, 0x90);
 		}
 
 		for (const std::uintptr_t field : effectIdFields)

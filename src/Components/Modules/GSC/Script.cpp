@@ -796,6 +796,99 @@ namespace Components::GSC
 
 		stringNodeSize = widenedStringNodeSize;
 	}
+	// Every distinct script string also takes an entry of scrStringGlob.hashTable, which has 28,672
+	// (STRINGLIST_SIZE 0x7000) and stood at about 27,700 while a map's scripts compiled. Over that
+	// SL_GetStringOfSize calls Com_Error, whose call stack dump makes a string again: it recursed until
+	// the stack overflowed (mp_zombie_castle). The table moves to 65,536 entries next to the code,
+	// as many as there are string IDs; an entry links the next by its 16-bit index. The hash still
+	// picks one of the first 28,671 as the head of a chain, the rest only hold chain members.
+	struct StringTableSite
+	{
+		std::uintptr_t address;
+		std::uint8_t length;
+		std::uint8_t offset;
+	};
+
+	// Every rip-relative reference to the table (or entries 0 and 1 of it), its displacement the last 4 bytes.
+	constexpr StringTableSite stringTableSites[] =
+	{
+		{ 0x140220FE9, 7, 0x0 }, { 0x14022127E, 7, 0x0 }, { 0x140221332, 7, 0x0 }, { 0x140221371, 7, 0x0 },
+		{ 0x140221385, 6, 0x0 }, { 0x1402213B4, 7, 0x0 }, { 0x1402213C4, 6, 0x0 }, { 0x140221405, 7, 0x0 },
+		{ 0x140221496, 7, 0x0 }, { 0x1402214C4, 7, 0x0 }, { 0x1402214EE, 6, 0x0 }, { 0x140221524, 7, 0x0 },
+		{ 0x140221535, 6, 0x0 }, { 0x14022179E, 7, 0x0 }, { 0x140221B46, 7, 0x8 }, { 0x140221B4D, 7, 0x0 },
+		{ 0x140221B54, 7, 0x0 }, { 0x140221B85, 7, 0x4 }, { 0x140221C4A, 7, 0x0 }, { 0x140221CEA, 6, 0x0 },
+		{ 0x140221D00, 7, 0x0 }, { 0x140221D7C, 7, 0x0 }, { 0x140221E1A, 6, 0x0 }, { 0x140221E30, 7, 0x0 },
+		{ 0x140221E92, 7, 0xC }, { 0x140221F28, 7, 0x8 }, { 0x14022210B, 7, 0xC }, { 0x1402222F4, 7, 0x0 },
+		{ 0x14022239D, 7, 0x0 }, { 0x1402223DE, 7, 0x0 }, { 0x1402223F2, 6, 0x0 }, { 0x140222426, 7, 0x0 },
+		{ 0x140222435, 6, 0x0 }, { 0x14022246E, 7, 0x0 }, { 0x1402224FF, 7, 0x0 }, { 0x14022252E, 7, 0x0 },
+		{ 0x14022255E, 6, 0x0 }, { 0x140222590, 7, 0x0 }, { 0x1402225A4, 6, 0x0 },
+	};
+
+	struct StringTableLimit
+	{
+		std::uintptr_t immediate;
+		std::uint32_t engine;
+		std::uint32_t widened;
+	};
+
+	// SL_Init's free list and the three loops over all entries that drop or move a system's strings.
+	constexpr StringTableLimit stringTableLimits[] =
+	{
+		{ 0x140221B7A, 0x7000, 0x10000 }, { 0x140221EE6, 0x7000, 0x10000 },
+		{ 0x14022215B, 0x7000, 0x10000 }, { 0x140221F31, 0x6FFF, 0xFFFF },
+	};
+
+	constexpr std::uintptr_t scrStringGlob_hashTable = 0x141EF1800;
+	constexpr std::size_t stringTableEntries = 0x10000;
+	constexpr std::size_t stringTableEntrySize = 8;
+
+	static std::int64_t StringTableSiteTarget(const StringTableSite& site)
+	{
+		const std::uintptr_t end = Utils::Hook::Rebase(site.address) + site.length;
+		return static_cast<std::int64_t>(end) + *reinterpret_cast<const std::int32_t*>(end - 4);
+	}
+
+	static void WidenStringTable()
+	{
+		const bool isExpected = std::ranges::all_of(stringTableSites, [](const StringTableSite& site)
+		{
+			return StringTableSiteTarget(site) == static_cast<std::int64_t>(Utils::Hook::Rebase(scrStringGlob_hashTable) + site.offset);
+		}) && std::ranges::all_of(stringTableLimits, [](const StringTableLimit& limit)
+		{
+			return *reinterpret_cast<const std::uint32_t*>(Utils::Hook::Rebase(limit.immediate)) == limit.engine;
+		});
+		if (!isExpected)
+		{
+			Logger::Warning("script: the string hash table code does not read as expected, it stays at 28,672 strings\n");
+			return;
+		}
+
+		auto* const table = static_cast<std::uint8_t*>(Utils::Hook::AllocateDataNear(stringTableSites[0].address, stringTableEntries * stringTableEntrySize));
+		const bool isReachable = table && std::ranges::all_of(stringTableSites, [table](const StringTableSite& site)
+		{
+			const std::int64_t displacement = reinterpret_cast<std::int64_t>(table + site.offset)
+				- static_cast<std::int64_t>(Utils::Hook::Rebase(site.address) + site.length);
+			return displacement >= INT32_MIN && displacement <= INT32_MAX;
+		});
+		if (!isReachable)
+		{
+			Logger::Warning("script: no room for the string hash table next to the code, it stays at 28,672 strings\n");
+			return;
+		}
+
+		for (const auto& site : stringTableSites)
+		{
+			const std::uintptr_t end = Utils::Hook::Rebase(site.address) + site.length;
+			Utils::Hook::Set<std::int32_t>(reinterpret_cast<void*>(end - 4),
+				static_cast<std::int32_t>(reinterpret_cast<std::int64_t>(table + site.offset) - static_cast<std::int64_t>(end)));
+		}
+
+		for (const auto& limit : stringTableLimits)
+		{
+			Utils::Hook::Set<std::uint32_t>(limit.immediate, limit.widened);
+		}
+	}
+
 
 	Script::Script()
 	{
@@ -825,6 +918,8 @@ namespace Components::GSC
 				WidenStringNodes();
 			}
 		}
+
+		WidenStringTable();
 
 		struct CallSite
 		{

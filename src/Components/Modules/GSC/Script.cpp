@@ -605,9 +605,12 @@ namespace Components::GSC
 		}
 	}
 
+	// 12 bytes as the engine has it, 16 once WidenStringNodes moved the nodes.
+	static std::size_t stringNodeSize = memoryNodeSize;
+
 	static unsigned int StringNodeCount(const int bytes)
 	{
-		return (static_cast<unsigned int>(bytes) + memoryNodeSize - 1) / memoryNodeSize;
+		return static_cast<unsigned int>((static_cast<std::size_t>(bytes) + stringNodeSize - 1) / stringNodeSize);
 	}
 
 	static unsigned int MT_AllocStringIndex(const int bytes, [[maybe_unused]] const int type)
@@ -661,7 +664,7 @@ namespace Components::GSC
 		}
 	}
 
-	static void CompactScriptStrings()
+	static bool CompactScriptStrings()
 	{
 		static constexpr std::uint8_t allocBytes[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10 };
 		static constexpr std::uint8_t freeBytes[] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0xD9, 0x8B, 0xCA };
@@ -669,7 +672,7 @@ namespace Components::GSC
 			|| !Utils::Hook::MatchesBytes(MT_FreeIndex, freeBytes, sizeof(freeBytes)))
 		{
 			Logger::Warning("script: indexed allocator does not match the expected engine code\n");
-			return;
+			return false;
 		}
 
 		stringFreeBitmap = reinterpret_cast<std::uint32_t*>(Utils::Hook::Rebase(MT_FreeBitmap));
@@ -680,11 +683,118 @@ namespace Components::GSC
 			mtAllocIndexHook.Uninstall();
 			mtFreeIndexHook.Uninstall();
 			Logger::Warning("script: could not install the compact string allocator\n");
-			return;
+			return false;
 		}
 
 		mtAllocIndexHook.Quick();
 		mtFreeIndexHook.Quick();
+		return true;
+	}
+
+	// Script strings are 16-bit IDs of 12-byte nodes, and one map's scripts, its zones and the compiler's
+	// own names (freed once the scripts are linked) peaked at 62,800 of the 65,536 nodes: a map loaded
+	// after another went over. With 16-byte nodes most names fit one node instead of two, a fifth
+	// fewer nodes for the same strings. The engine converts an ID to its node only in the string
+	// functions, as "lea r, [id + id*2]; shl r, 2" next to a load of scrMemTreePub.mt_buffer: each becomes
+	// "lea r, [id + id]; shl r, 3". The nodes move to a buffer of 1 MiB, which MT_Init reads from the
+	// first bytes of the engine's own 768 KiB array instead of taking that array's address.
+	struct StringOffsetSite
+	{
+		std::uintptr_t lea;
+		std::uint8_t leaLength;
+		std::uintptr_t shl;
+		std::uint8_t shlLength;
+	};
+
+	constexpr StringOffsetSite stringOffsetSites[] =
+	{
+		{ 0x140221025, 3, 0x140221028, 3 }, { 0x140221073, 3, 0x140221076, 3 }, { 0x1402212DE, 3, 0x1402212E1, 3 },
+		{ 0x140221346, 3, 0x140221349, 3 }, { 0x140221572, 4, 0x140221579, 3 }, { 0x1402215E0, 3, 0x1402215E3, 3 },
+		{ 0x14022166B, 3, 0x14022166E, 3 }, { 0x14022168B, 3, 0x14022168E, 3 }, { 0x1402217F3, 4, 0x1402217F7, 3 },
+		{ 0x140221833, 3, 0x140221836, 3 }, { 0x140221AE0, 3, 0x140221AE3, 3 }, { 0x140221BCA, 4, 0x140221BD0, 4 },
+		{ 0x140221D39, 3, 0x140221D3F, 3 }, { 0x140221EAB, 3, 0x140221EAE, 3 }, { 0x140221F40, 4, 0x140221F44, 4 },
+		{ 0x1402220A3, 4, 0x1402220A7, 4 }, { 0x140222122, 3, 0x140222125, 3 }, { 0x140222180, 4, 0x140222187, 4 },
+		{ 0x1402221DD, 3, 0x1402221E3, 3 }, { 0x140222341, 3, 0x140222344, 3 }, { 0x1402223B3, 3, 0x1402223B6, 3 },
+		{ 0x1402225DE, 3, 0x1402225E3, 3 }, { 0x140222660, 3, 0x140222666, 3 },
+	};
+
+	constexpr std::uintptr_t MT_Init_BufferLea = 0x14021E9D4;
+	static const std::uint8_t mtInitBufferLea[] = { 0x48, 0x8D, 0x05, 0x25, 0x0C, 0xC1, 0x01 };
+	constexpr std::uintptr_t MT_NodeArray = 0x141E2F600;
+	constexpr std::uintptr_t scrMemTreePub_mt_buffer = 0x141E2F588;
+	constexpr std::size_t widenedStringNodeSize = 16;
+
+	// The ID of the node a string pointer is in: (ptr - mt_buffer - 4) / 12 as a multiply.
+	constexpr std::uintptr_t SL_StringIndexOfPointer_Divide = 0x140221637;
+	static const std::uint8_t stringIndexDivide[] =
+	{
+		0x48, 0xB8, 0xAB, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x2A, 0x48, 0x83, 0xE9, 0x04, 0x48, 0xF7,
+		0xE9, 0x48, 0xD1, 0xFA, 0x48, 0x8B, 0xC2, 0x48, 0xC1, 0xE8, 0x3F, 0x48, 0x03, 0xC2, 0xC3,
+	};
+	// sub rcx, 4; shr rcx, 4; mov rax, rcx; ret
+	static const std::uint8_t stringIndexShift[] = { 0x48, 0x83, 0xE9, 0x04, 0x48, 0xC1, 0xE9, 0x04, 0x48, 0x8B, 0xC1, 0xC3 };
+
+	// Whether a pointer is in the nodes: cmp rcx, 0xBFFFF, the last byte of the 768 KiB.
+	constexpr std::uintptr_t SL_IsInStringBuffer_Limit = 0x140221BA7;
+	static const std::uint8_t stringBufferLimit[] = { 0x33, 0xC0, 0x48, 0x81, 0xF9, 0xFF, 0xFF, 0x0B, 0x00 };
+
+	static bool IsStringOffsetSite(const StringOffsetSite& site)
+	{
+		const auto* lea = reinterpret_cast<const std::uint8_t*>(Utils::Hook::Rebase(site.lea));
+		const auto* shl = reinterpret_cast<const std::uint8_t*>(Utils::Hook::Rebase(site.shl));
+		const std::uint8_t sib = lea[site.leaLength - 1];
+		const std::uint8_t modrm = lea[site.leaLength - 2];
+
+		// lea r32, [base + index*2] with base and index the same register, then shl r32, 2.
+		return lea[site.leaLength - 3] == 0x8D && (modrm & 0xC7) == 0x04 && (sib & 0xC0) == 0x40
+			&& ((sib >> 3) & 7) == (sib & 7) && (sib & 7) != 5
+			&& shl[site.shlLength - 3] == 0xC1 && (shl[site.shlLength - 2] & 0xF8) == 0xE0 && shl[site.shlLength - 1] == 2;
+	}
+
+	static void WidenStringNodes()
+	{
+		const bool isExpected = std::ranges::all_of(stringOffsetSites, IsStringOffsetSite)
+			&& Utils::Hook::MatchesBytes(MT_Init_BufferLea, mtInitBufferLea, sizeof(mtInitBufferLea))
+			&& Utils::Hook::MatchesBytes(SL_StringIndexOfPointer_Divide, stringIndexDivide, sizeof(stringIndexDivide))
+			&& Utils::Hook::MatchesBytes(SL_IsInStringBuffer_Limit, stringBufferLimit, sizeof(stringBufferLimit));
+		if (!isExpected)
+		{
+			Logger::Warning("script: the string functions do not read as expected, script strings stay in 12-byte nodes\n");
+			return;
+		}
+
+		// MT_Init has not run yet, or the strings it made would be read at the wrong offsets.
+		if (*reinterpret_cast<void**>(Utils::Hook::Rebase(scrMemTreePub_mt_buffer)))
+		{
+			Logger::Warning("script: the string table is already set up, script strings stay in 12-byte nodes\n");
+			return;
+		}
+
+		void* const nodes = VirtualAlloc(nullptr, stringNodeCount * widenedStringNodeSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+		if (!nodes)
+		{
+			Logger::Warning("script: could not allocate the 16-byte string nodes, script strings stay in 12-byte nodes\n");
+			return;
+		}
+
+		*reinterpret_cast<void**>(Utils::Hook::Rebase(MT_NodeArray)) = nodes;
+		// lea rax, [MT_NodeArray] -> mov rax, [MT_NodeArray]
+		Utils::Hook::Set<std::uint8_t>(MT_Init_BufferLea + 1, 0x8B);
+
+		for (const auto& site : stringOffsetSites)
+		{
+			const std::uintptr_t sib = site.lea + site.leaLength - 1;
+			Utils::Hook::Set<std::uint8_t>(sib, *reinterpret_cast<const std::uint8_t*>(Utils::Hook::Rebase(sib)) & 0x3F);
+			Utils::Hook::Set<std::uint8_t>(site.shl + site.shlLength - 1, 3);
+		}
+
+		for (std::size_t i = 0; i != sizeof(stringIndexShift); ++i)
+		{
+			Utils::Hook::Set<std::uint8_t>(SL_StringIndexOfPointer_Divide + i, stringIndexShift[i]);
+		}
+		Utils::Hook::Set<std::uint32_t>(SL_IsInStringBuffer_Limit + 5, static_cast<std::uint32_t>(stringNodeCount * widenedStringNodeSize - 1));
+
+		stringNodeSize = widenedStringNodeSize;
 	}
 
 	Script::Script()
@@ -710,7 +820,10 @@ namespace Components::GSC
 
 		if (MoveMemoryTreeBlocks())
 		{
-			CompactScriptStrings();
+			if (CompactScriptStrings())
+			{
+				WidenStringNodes();
+			}
 		}
 
 		struct CallSite

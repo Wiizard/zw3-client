@@ -71,6 +71,8 @@ namespace Components
 	static Utils::Hook weaponHooks[std::size(PM_WeaponCalls)];
 
 	constexpr std::uintptr_t BG_GetWeaponDef = 0x14009C8A0;
+	constexpr std::uintptr_t BG_WeaponHasAnim = 0x14009E050;
+	constexpr std::uintptr_t BG_AmmoInClip = 0x1400964F0;
 	constexpr std::uintptr_t CG_SelectWeaponIndex_GetDefCall = 0x1400C5292;
 	constexpr std::uintptr_t CG_SelectWeaponIndex_Fail = 0x1400C5311;
 	static const std::uint8_t selectFail[] = { 0x32, 0xC0, 0xE9, 0x94, 0x01, 0x00, 0x00 };
@@ -95,6 +97,31 @@ namespace Components
 
 		return def && def->weapType == Game::WEAPTYPE_PROJECTILE && def->fireType == Game::WEAPON_FIRETYPE_SINGLESHOT
 			&& def->iHoldFireTime > 0;
+	}
+
+	// The engine plays WEAP_ANIM_HOLD_FIRE for thrown grenades only. Here it draws the bow while the
+	// trigger is held; the shot's own animation follows on release.
+	static void StartHoldFireAnim(Game::playerState_s* ps)
+	{
+		constexpr int holdFireAnimIndex = 4;
+		constexpr int animToggleBit = 0x200;
+		const unsigned int weapon = ps->weapCommon.weapon;
+		auto& hand = ps->weapState[Game::WEAPON_HAND_RIGHT];
+
+		if (hand.weaponState != Game::WEAPON_READY || (hand.weapAnim & ~animToggleBit) == Game::WEAP_ANIM_HOLD_FIRE)
+		{
+			return;
+		}
+
+		const auto hasAnim = reinterpret_cast<int(*)(const Game::playerState_s*, unsigned int, int, int)>(Utils::Hook::Rebase(BG_WeaponHasAnim));
+		const auto ammoInClip = reinterpret_cast<int(*)(const Game::playerState_s*, unsigned int, int)>(Utils::Hook::Rebase(BG_AmmoInClip));
+
+		if (ammoInClip(ps, weapon, Game::WEAPON_HAND_RIGHT) <= 0 || !hasAnim(ps, weapon, holdFireAnimIndex, Game::WEAPON_HAND_RIGHT))
+		{
+			return;
+		}
+
+		hand.weapAnim = (~hand.weapAnim & animToggleBit) | Game::WEAP_ANIM_HOLD_FIRE;
 	}
 
 	void Weapon::PM_Weapon_Stub(Game::pmove_s* pm, void* pml)
@@ -136,6 +163,11 @@ namespace Components
 		if (isCharging)
 		{
 			pm->cmd.buttons = (pm->cmd.buttons & ~Game::CMD_BUTTON_ATTACK) | attack;
+
+			if (attack)
+			{
+				StartHoldFireAnim(pm->ps);
+			}
 		}
 	}
 

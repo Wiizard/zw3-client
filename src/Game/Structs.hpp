@@ -1774,6 +1774,7 @@ namespace Game
 
 	enum
 	{
+		WEAPON_READY = 0x0,
 		WEAPON_RAISING = 0x1,
 		WEAPON_DROPPING = 0x3,
 		WEAPON_DROPPING_QUICK = 0x4,
@@ -1783,6 +1784,7 @@ namespace Game
 	enum
 	{
 		WEAP_ANIM_QUICK_DROP = 0x14,
+		WEAP_ANIM_HOLD_FIRE = 0x1D,
 	};
 
 	enum

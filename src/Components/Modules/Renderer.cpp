@@ -7,6 +7,8 @@
 #include "RawMouse.hpp"
 #include "Scheduler.hpp"
 #include "RendererDepthBias.hpp"
+#include "RendererSceneCopy.hpp"
+#include "RendererSunShadow.hpp"
 #include "RendererArchitecture.hpp"
 #include "FxSpotlight.hpp"
 
@@ -336,6 +338,16 @@ namespace Components
 		if (!RendererDepthBias::Install())
 		{
 			Logger::Error("renderer: decal depth-bias calls differ; precise BO3 decal offsets not installed\n");
+		}
+
+		if (!RendererSceneCopy::Install())
+		{
+			Logger::Error("renderer: the draw lists differ; shock waves hide converted water\n");
+		}
+
+		if (!RendererSunShadow::Install())
+		{
+			Logger::Error("renderer: the choice of shadowed lights differs; models lit by the sun flash when no sunlit ground is in view\n");
 		}
 
 		if (!FxSpotlight::Install())

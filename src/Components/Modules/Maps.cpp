@@ -929,6 +929,11 @@ namespace Components
 
 	void Maps::G_InitGlass_Hk()
 	{
+		// The game starts while the map's zone still loads, and the engine takes the glass from its
+		// MP world without waiting for it. Read too early, the map ran with no glass pieces at all
+		// and the first trace through one of its panes crashed in G_Glass_IsSolid.
+		reinterpret_cast<void(*)()>(Utils::Hook::Rebase(DB_SyncXAssets))();
+
 		const auto glassInit = reinterpret_cast<void(*)()>(Utils::Hook::Rebase(G_InitGlass));
 		auto* const glassSource = reinterpret_cast<void**>(Utils::Hook::Rebase(G_InitGlass_GlassSource));
 		const auto* const mpName = *reinterpret_cast<const char**>(Utils::Hook::Rebase(G_InitGlass_GlassSource - gameWorldMpName));

@@ -9,6 +9,7 @@
 #include "Modules/CollmapCollision.hpp"
 #include "Modules/CrateCollision.hpp"
 #include "Modules/ZombieCollision.hpp"
+#include "Modules/StaticModelResize.hpp"
 #include "Modules/BotAI/BotAI.hpp"
 #include "Modules/Bots.hpp"
 #include "Modules/Console.hpp"
@@ -204,6 +205,7 @@ namespace Components
 		Register(new CrateCollision());
 		Register(new CollmapCollision());
 		Register(new ZombieCollision());
+		Register(new StaticModelResize());
 		Register(new ClipDebug());
 		Register(new Discovery());
 		Register(new Elevators());

@@ -70,6 +70,11 @@ namespace Components
 
 	static Utils::Hook weaponHooks[std::size(PM_WeaponCalls)];
 
+	constexpr std::uintptr_t G_GivePlayerWeapon = 0x1401884F0;
+	constexpr std::uintptr_t G_GivePlayerWeaponCalls[] = { 0x140163FBF, 0x14016E78C, 0x14016EC93 };
+
+	static Utils::Hook giveWeaponHooks[std::size(G_GivePlayerWeaponCalls)];
+
 	constexpr std::uintptr_t BG_GetWeaponDef = 0x14009C8A0;
 	constexpr std::uintptr_t BG_WeaponHasAnim = 0x14009E050;
 	constexpr std::uintptr_t BG_AmmoInClip = 0x1400964F0;
@@ -169,6 +174,36 @@ namespace Components
 				StartHoldFireAnim(pm->ps);
 			}
 		}
+	}
+
+	// An akimbo weapon passes its pair on to its alternate weapons without asking their noDualWield.
+	// Such a weapon was then held in both hands, the second one idling inside the first.
+	static int GivePlayerWeapon_Stub(Game::playerState_s* ps, unsigned int weapon, unsigned char weaponModel, int akimbo)
+	{
+		const int isGiven = reinterpret_cast<int(*)(Game::playerState_s*, unsigned int, unsigned char, int)>(
+			Utils::Hook::Rebase(G_GivePlayerWeapon))(ps, weapon, weaponModel, akimbo);
+
+		if (!isGiven || !akimbo)
+		{
+			return isGiven;
+		}
+
+		for (const unsigned int held : ps->weaponsEquipped)
+		{
+			if (!held || !Game::BG_GetWeaponDef(held)->noDualWield)
+			{
+				continue;
+			}
+
+			auto* const state = Game::BG_GetEquippedWeaponState(ps, held);
+
+			if (state)
+			{
+				state->dualWielding = false;
+			}
+		}
+
+		return isGiven;
 	}
 
 	void* Weapon::LoadNoneWeaponHook()
@@ -1816,6 +1851,39 @@ namespace Components
 			}
 
 			Logger::Error("weapon: could not hook PmoveSingle's PM_Weapon calls, bg_disableDoubleTaps and charge shots do nothing\n");
+		}
+
+		bool isGiveSeated = true;
+
+		for (const std::uintptr_t site : G_GivePlayerWeaponCalls)
+		{
+			isGiveSeated = Utils::Hook::BranchesTo(site, G_GivePlayerWeapon, HOOK_CALL) && isGiveSeated;
+		}
+
+		if (isGiveSeated)
+		{
+			for (std::size_t i = 0; i < std::size(G_GivePlayerWeaponCalls); ++i)
+			{
+				isGiveSeated = giveWeaponHooks[i].Initialize(G_GivePlayerWeaponCalls[i], reinterpret_cast<void*>(GivePlayerWeapon_Stub), HOOK_CALL)
+					->Install()->IsInstalled() && isGiveSeated;
+			}
+		}
+
+		if (isGiveSeated)
+		{
+			for (auto& hook : giveWeaponHooks)
+			{
+				hook.Quick();
+			}
+		}
+		else
+		{
+			for (auto& hook : giveWeaponHooks)
+			{
+				hook.Uninstall();
+			}
+
+			Logger::Error("weapon: could not hook the giving of weapons, the single alternate weapon of an akimbo pair shows twice\n");
 		}
 
 		const bool isSelectExpected = Utils::Hook::BranchesTo(CG_SelectWeaponIndex_GetDefCall, BG_GetWeaponDef, HOOK_CALL)

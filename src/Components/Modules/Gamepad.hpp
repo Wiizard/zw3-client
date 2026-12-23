@@ -16,6 +16,7 @@ namespace Components
 		static constexpr int RUMBLE_CONFIGSTRINGS_COUNT = 32;
 
 		static void OnMouseMove(int x, int y, int dx, int dy);
+		static bool IsInUse();
 
 		static void PlayHapticEffect(const Controller::Haptic::Effect& effect);
 		static void StopHapticEffect(std::uint32_t tag);

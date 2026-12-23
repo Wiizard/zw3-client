@@ -3,6 +3,7 @@
 #include "UIFeeder.hpp"
 #include "Dedicated.hpp"
 #include "Events.hpp"
+#include "Gamepad.hpp"
 #include "Localization.hpp"
 #include "Logger.hpp"
 #include "Maps.hpp"
@@ -396,9 +397,33 @@ namespace Components
 		}
 	}
 
+	static bool IsScrollKey(int key)
+	{
+		switch (key)
+		{
+		case Game::K_UPARROW:
+		case Game::K_DOWNARROW:
+		case Game::K_LEFTARROW:
+		case Game::K_RIGHTARROW:
+		case Game::K_PGUP:
+		case Game::K_PGDN:
+			return true;
+
+		default:
+			return false;
+		}
+	}
+
 	int UIFeeder::ListBoxHandleKey(Game::UiContext* context, Game::itemDef_s* item, int key, int down, int force)
 	{
 		const auto handleKey = Utils::Hook::Call<int(Game::UiContext*, Game::itemDef_s*, int, int, int)>(Item_ListBox_HandleKey);
+
+		// The game only scrolls the list under the mouse cursor, which does not
+		// follow the controller.
+		if (Gamepad::IsInUse() && IsScrollKey(key))
+		{
+			force = 1;
+		}
 
 		const bool isWheel = key == wheelDownKey || key == wheelUpKey;
 		Game::listBoxDef_s* const listBox = Game::Item_GetListBoxDef(item);

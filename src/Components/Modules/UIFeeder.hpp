@@ -37,6 +37,8 @@ namespace Components
 
 		static void Select(float feeder, unsigned int index, bool resetScroll = false);
 
+		static int FeederCount(int localClientNum, float feeder);
+
 	private:
 		static std::unordered_map<float, Callbacks> feeders;
 		static std::unordered_map<float, EngineCallbacks> extensions;
@@ -55,8 +57,6 @@ namespace Components
 		static EngineCallbacks* FindExtension(float feeder);
 
 		static bool ShouldOverride(float feeder);
-
-		static int FeederCount(int localClientNum, float feeder);
 
 		static const char* FeederItemText(int localClientNum, Game::itemDef_s* item, float feeder,
 			int index, int column, float* a6, float* a7, float* a8, float* a9, Game::Material** material);

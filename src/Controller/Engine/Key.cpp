@@ -7,6 +7,7 @@
 #include "Controller/Mapping/StickLayout.hpp"
 
 #include "Components/Modules/Command.hpp"
+#include "Components/Modules/UIFeeder.hpp"
 
 namespace Controller::Engine
 {
@@ -127,6 +128,53 @@ namespace Controller::Engine
 		default:
 			return false;
 		}
+	}
+
+	static bool IsUpKey(EngineKey key) noexcept
+	{
+		return key == EngineKey::DpadUp || key == EngineKey::ApadUp || key == EngineKey::RStickUp;
+	}
+
+	static bool IsDownKey(EngineKey key) noexcept
+	{
+		return key == EngineKey::DpadDown || key == EngineKey::ApadDown || key == EngineKey::RStickDown;
+	}
+
+	// A list wraps around at its ends, so up and down alone never leave it.
+	static bool IsAtListEnd(Game::itemDef_s* item, bool isUp)
+	{
+		if (!item || item->type != Game::ITEM_TYPE_LISTBOX || (item->window.staticFlags & Game::WINDOW_STATIC_HORIZONTAL_SCROLL))
+		{
+			return false;
+		}
+
+		const Game::listBoxDef_s* const listBox = Game::Item_GetListBoxDef(item);
+
+		if (!listBox)
+		{
+			return false;
+		}
+
+		int first = item->cursorPos[localClient];
+		int last = first;
+
+		if (listBox->notselectable)
+		{
+			first = listBox->startPos[localClient];
+			last = first;
+
+			if (listBox->elementHeight > 0.0f)
+			{
+				last += static_cast<int>(item->window.rect.h / listBox->elementHeight) - 1;
+			}
+		}
+
+		if (isUp)
+		{
+			return first <= 0;
+		}
+
+		return last >= Components::UIFeeder::FeederCount(localClient, item->special) - 1;
 	}
 
 	static int BindingFor(EngineKey key) noexcept
@@ -779,11 +827,25 @@ namespace Controller::Engine
 			return;
 		}
 
+		const bool isFreshPress = Game::playerKeys[localClient].keys[static_cast<int>(key)].repeats == 1;
+		const bool isListKey = isFreshPress && (IsUpKey(key) || IsDownKey(key));
+		const bool isLeavingList = isListKey && focused >= 0 && focused < menu->itemCount && IsAtListEnd(menu->items[focused], IsUpKey(key));
+
 		for (const auto& menuKey : menuKeys)
 		{
 			if (menuKey.controller == key)
 			{
 				int routed = menuKey.keyboard;
+
+				if (isLeavingList && IsUpKey(key))
+				{
+					routed = Game::K_LEFTARROW;
+				}
+				else if (isLeavingList)
+				{
+					routed = Game::K_RIGHTARROW;
+				}
+
 				if (key == EngineKey::ButtonStart && menu && menu->window.name && std::strcmp(menu->window.name, "main_text") == 0)
 				{
 					routed = Game::K_ENTER;

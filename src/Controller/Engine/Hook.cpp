@@ -349,7 +349,7 @@ namespace Controller::Engine
 			return true;
 		}
 
-		return installedRuntime != nullptr && installedRuntime->Keys().IsInUse();
+		return IsControllerInUse();
 	}
 
 	static void CL_MouseMove_Hk(int localClientNum, Game::usercmd_s* cmd, float frameTime)
@@ -685,5 +685,10 @@ namespace Controller::Engine
 		{
 			installedRuntime->Keys().NoteOtherInput();
 		}
+	}
+
+	bool IsControllerInUse()
+	{
+		return installedRuntime != nullptr && installedRuntime->Keys().IsInUse();
 	}
 }

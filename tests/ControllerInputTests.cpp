@@ -2,6 +2,7 @@
 #include "Controller/Engine/Key.hpp"
 #include "Controller/Engine/Engine.hpp"
 #include "Components/Modules/Command.hpp"
+#include "Components/Modules/UIFeeder.hpp"
 
 #include <iostream>
 
@@ -96,6 +97,7 @@ namespace Game
 	UI_KeyEvent_t UI_KeyEvent = [](int, int key, int down) { events.push_back({key, down}); };
 	Scoreboard_HandleInput_t Scoreboard_HandleInput = [](int, int key) { events.push_back({key, 1}); return true; };
 	Key_GetBindingForCmd_t Key_GetBindingForCmd = Binding;
+	Item_GetListBoxDef_t Item_GetListBoxDef = [](itemDef_s* item) { return item->typeData.listBox; };
 	Dvar_SetBool_t Dvar_SetBool = [](const dvar_t* dvar, bool value) { const_cast<dvar_t*>(dvar)->current.enabled = value; };
 }
 
@@ -113,6 +115,7 @@ namespace Controller::Engine
 namespace Components
 {
 	void Command::ExecBinding(int, int binding, int) { bindings.push_back(binding); }
+	int UIFeeder::FeederCount(int, float) { return 3; }
 }
 
 int main()
@@ -179,6 +182,50 @@ int main()
 			catcher = 0;
 			f.ButtonEvent(Button::FaceWest, false);
 			Require(events.back().key == shortcut.key && events.back().down == 0, "key release lost its route after the menu closed");
+		}
+		{
+			Fixture f;
+			Game::listBoxDef_s listBox{};
+			Game::itemDef_s list{};
+			list.type = Game::ITEM_TYPE_LISTBOX;
+			list.typeData.listBox = &listBox;
+			Game::itemDef_s* items[] = { &list };
+			Game::menuDef_t menu{};
+			menu.window.dynamicFlags[0] = Game::WINDOW_DYNAMIC_VISIBLE;
+			menu.items = items;
+			menu.itemCount = 1;
+			ui.menuStack[0] = &menu; ui.openMenuCount = 1;
+
+			const auto press = [&f](Button button)
+			{
+				f.ButtonEvent(button, true);
+				const int key = events.back().key;
+				f.ButtonEvent(button, false);
+				Require(events.back().key == key && events.back().down == 0, "leaving a list lost the release of its key");
+				return key;
+			};
+
+			list.cursorPos[0] = 1;
+			Require(press(Button::DpadUp) == Game::K_UPARROW && press(Button::DpadDown) == Game::K_DOWNARROW, "a row inside a list must scroll");
+			list.cursorPos[0] = 0;
+			Require(press(Button::DpadUp) == Game::K_LEFTARROW && press(Button::DpadDown) == Game::K_DOWNARROW, "up on the first row must leave the list");
+			list.cursorPos[0] = 2;
+			Require(press(Button::DpadDown) == Game::K_RIGHTARROW && press(Button::DpadUp) == Game::K_UPARROW, "down on the last row must leave the list");
+
+			list.cursorPos[0] = 1;
+			f.ButtonEvent(Button::DpadDown, true);
+			list.cursorPos[0] = 2;
+			now += 420; f.keys.Tick();
+			Require(events.back().key == Game::K_DOWNARROW, "holding down must not leave the list");
+			f.ButtonEvent(Button::DpadDown, false);
+
+			listBox.notselectable = 1;
+			listBox.elementHeight = 10.0f;
+			list.window.rect.h = 20.0f;
+			list.cursorPos[0] = 0;
+			Require(press(Button::DpadUp) == Game::K_LEFTARROW && press(Button::DpadDown) == Game::K_DOWNARROW, "a text list must scroll until its last line shows");
+			listBox.startPos[0] = 1;
+			Require(press(Button::DpadUp) == Game::K_UPARROW && press(Button::DpadDown) == Game::K_RIGHTARROW, "a fully scrolled text list must be left downwards");
 		}
 		{
 			Fixture f;

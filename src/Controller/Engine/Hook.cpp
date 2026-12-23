@@ -269,9 +269,12 @@ namespace Controller::Engine
 
 	static std::size_t ShownCommandKeys(int localClientNum, const char* cmd, int (&keys)[2])
 	{
-		const bool isControllerInUse = installedRuntime != nullptr && installedRuntime->Keys().IsInUse();
+		if (installedRuntime == nullptr)
+		{
+			return BindBridge::BoundKeys(localClientNum, false, cmd, keys);
+		}
 
-		return BindBridge::CommandKeys(localClientNum, isControllerInUse, cmd, keys);
+		return installedRuntime->Binds().CommandKeys(localClientNum, installedRuntime->Keys().IsInUse(), cmd, keys);
 	}
 
 	static int Key_GetCommandAssignmentInternal_Hk(int localClientNum, const char* cmd, int* keys)

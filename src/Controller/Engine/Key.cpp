@@ -4,6 +4,7 @@
 #include "Controller/Engine/Engine.hpp"
 #include "Controller/Aim/Deadzone.hpp"
 #include "Controller/Mapping/Physical.hpp"
+#include "Controller/Mapping/StickLayout.hpp"
 
 #include "Components/Modules/Command.hpp"
 
@@ -39,6 +40,28 @@ namespace Controller::Engine
 		{ Button::DpadDown, EngineKey::DpadDown },
 		{ Button::DpadLeft, EngineKey::DpadLeft },
 		{ Button::DpadRight, EngineKey::DpadRight },
+	};
+
+	struct ScriptCommand
+	{
+		const char* bound;
+		const char* notified;
+	};
+
+	// Scripts listen for the keyboard commands, which no controller button is
+	// bound to. They are told about these without executing them a second time.
+	static constexpr ScriptCommand scriptCommands[] =
+	{
+		{ "+stance", "togglecrouch" },
+		{ "+speed_throw", "+toggleads_throw" },
+		{ "+usereload", "+activate" },
+		{ "+usereload", "+reload" },
+	};
+
+	static constexpr const char* moveCommands[2][2] =
+	{
+		{ "+back", "+forward" },
+		{ "+moveleft", "+moveright" },
 	};
 
 	struct MenuKey
@@ -137,6 +160,54 @@ namespace Controller::Engine
 		}
 
 		return Mapping::ToEngineKey(Mapping::ApadInput{ which, direction });
+	}
+
+	static bool IsHoldBinding(int binding) noexcept
+	{
+		return binding != 0 && binding < lastPlusBinding && (binding & 1) != 0;
+	}
+
+	static void NotifyScripts(int binding, bool isDown)
+	{
+		struct Pair
+		{
+			int bound;
+			int notified;
+		};
+
+		static const auto pairs = []
+		{
+			std::array<Pair, std::size(scriptCommands)> resolved{};
+
+			for (std::size_t i = 0; i != resolved.size(); ++i)
+			{
+				resolved[i] = { Game::Key_GetBindingForCmd(scriptCommands[i].bound), Game::Key_GetBindingForCmd(scriptCommands[i].notified) };
+			}
+
+			return resolved;
+		}();
+
+		if (binding == 0)
+		{
+			return;
+		}
+
+		for (const auto& pair : pairs)
+		{
+			if (pair.bound != binding)
+			{
+				continue;
+			}
+
+			if (isDown)
+			{
+				NotifyBinding(localClient, pair.notified);
+			}
+			else if (IsHoldBinding(pair.notified))
+			{
+				NotifyBinding(localClient, pair.notified + 1);
+			}
+		}
 	}
 
 	static float AdsLerp() noexcept
@@ -326,6 +397,7 @@ namespace Controller::Engine
 		}
 
 		this->DispatchApad(time);
+		this->NotifyMovement();
 		this->DispatchButtons(current, time);
 
 		this->buttons = current;
@@ -337,6 +409,7 @@ namespace Controller::Engine
 		// XInput suppresses unchanged packets. Held sticks must still repeat.
 		this->wasDeflected = this->isDeflected;
 		this->DispatchApad(time);
+		this->NotifyMovement();
 		this->DispatchButtons(this->buttons, time);
 	}
 
@@ -387,6 +460,58 @@ namespace Controller::Engine
 				}
 
 				this->Emit(negativeKey, event, time);
+			}
+		}
+	}
+
+	void KeyDispatcher::NotifyMovement()
+	{
+		const Mapping::StickLayout layout = Mapping::StickLayoutFromName(Read(this->dvars.sticksConfig, "thumbstick_default"));
+		const bool isBlocked = Game::Key_IsCatcherActive(localClient, Game::KEYCATCH_MASK_ANY)
+			&& Game::UI_GetActiveMenu(localClient) != Game::UIMENU_SCOREBOARD;
+
+		for (std::size_t i = 0; i != axisCount; ++i)
+		{
+			Stick which = Stick::Left;
+
+			if (i < 2)
+			{
+				which = Stick::Right;
+			}
+
+			const Mapping::VirtualAxis axis = Mapping::AxisFor(layout, which, (i % 2) == 0);
+
+			if (axis != Mapping::VirtualAxis::Forward && axis != Mapping::VirtualAxis::Side)
+			{
+				continue;
+			}
+
+			std::size_t move = 0;
+
+			if (axis == Mapping::VirtualAxis::Side)
+			{
+				move = 1;
+			}
+
+			for (std::size_t end = 0; end != 2; ++end)
+			{
+				const bool isMoving = !isBlocked && this->isDeflected[i][end];
+
+				if (this->isMoveNotified[move][end] == isMoving)
+				{
+					continue;
+				}
+
+				this->isMoveNotified[move][end] = isMoving;
+
+				int binding = Game::Key_GetBindingForCmd(moveCommands[move][end]);
+
+				if (binding != 0 && !isMoving)
+				{
+					++binding;
+				}
+
+				NotifyBinding(localClient, binding);
 			}
 		}
 	}
@@ -548,21 +673,16 @@ namespace Controller::Engine
 
 			if (binding != 0)
 			{
-				static const int stanceBinding = Game::Key_GetBindingForCmd("+stance");
-				if (event == KeyEvent::Pressed && binding == stanceBinding)
-				{
-					// ZW3's slide script listens for togglecrouch. Send that
-					// notification without executing a second stance change.
-					NotifyStancePress(localClient);
-				}
+				if (event == KeyEvent::Pressed) NotifyScripts(binding, true);
 				Components::Command::ExecBinding(localClient, binding, keyNum);
 			}
 
 			return;
 		}
 
-		if (binding != 0 && binding < lastPlusBinding && (binding & 1) != 0)
+		if (IsHoldBinding(binding))
 		{
+			NotifyScripts(binding, false);
 			Components::Command::ExecBinding(localClient, binding + 1, keyNum);
 		}
 
@@ -720,6 +840,7 @@ namespace Controller::Engine
 		this->releasedAt = {};
 		this->isDeflected = {};
 		this->wasDeflected = {};
+		this->NotifyMovement();
 		this->nextScroll = {};
 		this->scrollHoldStart = {};
 		this->menuKeyRoutes = {};

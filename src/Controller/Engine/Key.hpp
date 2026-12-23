@@ -48,6 +48,7 @@ namespace Controller::Engine
 		void Emit(Mapping::EngineKey key, KeyEvent event, unsigned int time);
 
 		void DispatchApad(unsigned int time);
+		void NotifyMovement();
 		void UpdateAds() noexcept;
 		void DispatchButtons(const ButtonSet& current, unsigned int time);
 
@@ -76,6 +77,9 @@ namespace Controller::Engine
 
 		std::array<std::array<bool, 2>, axisCount> isDeflected{};
 		std::array<std::array<bool, 2>, axisCount> wasDeflected{};
+
+		// Movement commands scripts were told about: forward/side, negative/positive.
+		std::array<std::array<bool, 2>, 2> isMoveNotified{};
 
 		std::array<unsigned int, Mapping::engineKeyCount> nextScroll{};
 		std::array<unsigned int, Mapping::engineKeyCount> scrollHoldStart{};

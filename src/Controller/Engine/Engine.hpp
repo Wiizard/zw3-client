@@ -19,7 +19,7 @@ namespace Controller::Engine
 	float ClientFrameTime() noexcept;
 
 	bool IsSprintButtonUpRequired(int client) noexcept;
-	void NotifyStancePress(int client);
+	void NotifyBinding(int client, int binding);
 
 	struct LocationSelection
 	{

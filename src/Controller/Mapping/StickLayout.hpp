@@ -24,6 +24,8 @@ namespace Controller::Mapping
 
 	StickLayout StickLayoutFromName(std::string_view name);
 
+	VirtualAxis AxisFor(StickLayout layout, Stick which, bool isHorizontal) noexcept;
+
 	struct ResolvedAxes
 	{
 		float side = 0.0f;

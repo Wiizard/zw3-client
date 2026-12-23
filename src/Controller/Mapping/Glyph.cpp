@@ -29,6 +29,14 @@ namespace Controller::Mapping
 		{ EngineKey::DpadDown, "^\x01\x32\x32\x09" "dpad_down", "^\x01\x32\x32\x0D" "dpad_ps3_down" },
 		{ EngineKey::DpadLeft, "^\x01\x32\x32\x09" "dpad_left", "^\x01\x32\x32\x0D" "dpad_ps3_left" },
 		{ EngineKey::DpadRight, "^\x01\x32\x32\x0A" "dpad_right", "^\x01\x32\x32\x0E" "dpad_ps3_right" },
+		{ EngineKey::ApadUp, "^\x01\x48\x32\x0D" "button_lstick", "^\x01\x48\x32\x0D" "button_ps3_l3" },
+		{ EngineKey::ApadDown, "^\x01\x48\x32\x0D" "button_lstick", "^\x01\x48\x32\x0D" "button_ps3_l3" },
+		{ EngineKey::ApadLeft, "^\x01\x48\x32\x0D" "button_lstick", "^\x01\x48\x32\x0D" "button_ps3_l3" },
+		{ EngineKey::ApadRight, "^\x01\x48\x32\x0D" "button_lstick", "^\x01\x48\x32\x0D" "button_ps3_l3" },
+		{ EngineKey::RStickUp, "^\x01\x48\x32\x0D" "button_rstick", "^\x01\x48\x32\x0D" "button_ps3_r3" },
+		{ EngineKey::RStickDown, "^\x01\x48\x32\x0D" "button_rstick", "^\x01\x48\x32\x0D" "button_ps3_r3" },
+		{ EngineKey::RStickLeft, "^\x01\x48\x32\x0D" "button_rstick", "^\x01\x48\x32\x0D" "button_ps3_r3" },
+		{ EngineKey::RStickRight, "^\x01\x48\x32\x0D" "button_rstick", "^\x01\x48\x32\x0D" "button_ps3_r3" },
 	};
 
 	GlyphFamily GlyphFamilyFor(Controller::Family device, std::optional<GlyphFamily> userOverride) noexcept

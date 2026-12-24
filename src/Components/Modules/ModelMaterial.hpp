@@ -15,7 +15,8 @@
 // - The highlight of a light was as bright on cloth as on polished steel, only wider. It now gets
 //   dimmer the wider it is, with a bright middle that runs out softly, as measured surfaces have.
 // - Where the normal turns within a pixel the highlight widens, which would flicker otherwise.
-// - Reflections were as bright in a dark corner as outside. They now follow the light around.
+// - Reflections were as bright in a dark corner as outside. They now follow the light around, from
+//   all sides together: a gun turns with the view, and its colour must not change with that.
 namespace Components::ModelMaterial
 {
 	using Tokens = std::vector<std::uint32_t>;
@@ -233,7 +234,7 @@ namespace Components::ModelMaterial
 
 		if (count < 2 || tokens[0] != version30 || !shader.Read(count) || shader.hasFlow
 			|| shader.reflections == none || shader.modelLighting == none || shader.lookupScale == none
-			|| std::popcount(shader.temps) > 29 || shader.constants.count() + 3 > shader.constants.size())
+			|| std::popcount(shader.temps) > 29 || shader.constants.count() + 4 > shader.constants.size())
 		{
 			return {};
 		}
@@ -313,8 +314,8 @@ namespace Components::ModelMaterial
 			shader.constants.set(number);
 			return number;
 		};
-		const auto c0At = takeConstant(), c1At = takeConstant(), c2At = takeConstant();
-		const auto c0 = Register(Constant, c0At), c1 = Register(Constant, c1At), c2 = Register(Constant, c2At);
+		const auto c0At = takeConstant(), c1At = takeConstant(), c2At = takeConstant(), c3At = takeConstant();
+		const auto c0 = Register(Constant, c0At), c1 = Register(Constant, c1At), c2 = Register(Constant, c2At), c3 = Register(Constant, c3At);
 		enum : std::uint32_t { X, Y, Z, W };
 
 		Result result;
@@ -325,9 +326,11 @@ namespace Components::ModelMaterial
 		EmitConstant(code, c0At, 0.69314718f, 0.5f, 0.2f, 1.0f);
 		EmitConstant(code, c1At, 1.0f / tuning.glossReference, tuning.dimmest, tuning.brightest, tuning.brightestReflection);
 
-		// The light comes as half of its square root
-		const float scale = 2.0f / tuning.lightReference;
+		// The light comes as half of its square root, and is the mean of four
+		constexpr std::uint32_t sides[] = { 0x00, 0x14, 0x11, 0x05 }; // Corners of a cube that lie apart: xxx, xyy, yxy, yyx
+		const float scale = 2.0f / tuning.lightReference / static_cast<float>(std::size(sides));
 		EmitConstant(code, c2At, 0.2126f * scale, 0.7152f * scale, 0.0722f * scale, tuning.darkestReflection);
+		EmitConstant(code, c3At, 1.0f, -1.0f, 0.0f, 0.0f);
 
 		for (std::size_t n = 0; n < all.size(); ++n)
 		{
@@ -367,7 +370,7 @@ namespace Components::ModelMaterial
 
 			code.insert(code.end(), from, from + all[n].size);
 
-			if (n == normalised)
+			if (n == normalised && hasHighlight)
 			{
 				Emit(code, Mov, { To(keptAt, maskXYZ), From(Register(Temp, normal)) });
 			}
@@ -381,12 +384,15 @@ namespace Components::ModelMaterial
 
 			if (n == reflectionLoad)
 			{
-				Emit(code, Max, { To(aAt, 1), Only(kept, Y) | absolute, Only(kept, Z) | absolute });
-				Emit(code, Max, { To(aAt, 1), Only(kept, X) | absolute, Only(a, X) });
-				Emit(code, Rcp, { To(aAt, 8), Only(a, X) });
-				Emit(code, Mul, { To(aAt, maskXYZ), From(kept), From(Register(Constant, shader.lookupScale)) });
-				Emit(code, Mad, { To(aAt, maskXYZ), From(a), Only(a, W), From(Register(Type(place), Number(place))) });
-				Emit(code, Tex, { To(aAt, 15), From(a), From(Register(Sampler, shader.modelLighting)) });
+				for (const auto side : sides)
+				{
+					const auto into = side == sides[0] ? a : b;
+					Emit(code, Mov, { To(Number(into), maskXYZ), From(c3, side) });
+					Emit(code, Mad, { To(Number(into), maskXYZ), From(into), From(Register(Constant, shader.lookupScale)), From(Register(Type(place), Number(place))) });
+					Emit(code, Tex, { To(Number(into), 15), From(into), From(Register(Sampler, shader.modelLighting)) });
+					if (into == b) Emit(code, Add, { To(aAt, maskXYZ), From(a), From(b) });
+				}
+
 				Emit(code, Dp3, { To(aAt, 1), From(a), From(c2) });
 				Emit(code, Max, { To(aAt, 1), Only(a, X), Only(c2, W) });
 				Emit(code, Min, { To(aAt, 1), Only(a, X), Only(c1, W) });

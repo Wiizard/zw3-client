@@ -220,13 +220,25 @@ int main(int argc, char** argv)
 			return 1;
 		}
 
-		unsigned int seen = 0, improved = 0, refused = 0, cut = 0, both = 0, models = 0, modelsWithGrain = 0, floors = 0, effects = 0, feathers = 0;
+		unsigned int seen = 0, improved = 0, refused = 0, cut = 0, both = 0, models = 0, modelsWithGrain = 0, floors = 0, effects = 0, feathers = 0, taken = 0;
 
 		for (const auto& entry : std::filesystem::directory_iterator(argv[1]))
 		{
 			if (entry.path().extension() != ".pso") continue;
 			const auto tokens = Load(entry.path());
 			++seen;
+
+			// What this client binds for its own must not be what a shader of the game or of a map reads
+			ModelMaterial::Detail::Shader original{ tokens.data(), {} };
+			if (tokens.front() == ModelMaterial::Detail::version30 && original.Read(tokens.size()))
+			{
+				bool isTaken = false;
+				for (std::uint32_t n = 0; n < 4; ++n) isTaken |= original.constants[FloorReflection::firstConstant + n];
+				for (const auto& i : original.instructions)
+					for (const auto unit : { SurfaceDetail::unit, FloorReflection::unit })
+						isTaken |= i.opcode == ModelMaterial::Detail::Dcl && ModelMaterial::Detail::Is(original.Operand(i, 1), ModelMaterial::Detail::Sampler, unit);
+				taken += isTaken;
+			}
 
 			// A shader cut short must not be read past its end
 			for (std::size_t part = 2; part < tokens.size(); part += 97)
@@ -271,6 +283,8 @@ int main(int argc, char** argv)
 
 		std::printf("        %u shaders, %u of walls improved, %u of %u models get a grain, %u refused\n", seen, improved, modelsWithGrain, models, refused);
 		std::printf("        %u of the walls can reflect, %u of %u effects get softer\n", floors, effects, feathers);
+		std::printf("        %u of the original shaders read what this client binds\n", taken);
+		Check(taken == 0, "nobody else reads the textures and constants of this client");
 		Check(floors > 500, "floors with a reflection can take a real one");
 		Check(effects * 10 > feathers * 7, "effects that fade by distance get softer");
 		Check(modelsWithGrain * 10 > models * 9, "models get the grain as well");

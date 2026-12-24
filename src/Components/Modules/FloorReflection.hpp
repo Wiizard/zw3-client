@@ -7,8 +7,8 @@
 // that. How much of it shows stays up to the shader: its gloss, its image and the angle.
 namespace Components::FloorReflection
 {
-	constexpr std::uint32_t unit = 14; // The engine's shaders for walls use none above the tenth
-	constexpr std::uint32_t firstConstant = 220; // Four of them, the engine's shaders end at 114
+	constexpr std::uint32_t unit = 14; // The engine's shaders use none above the tenth, converted glowing materials the fifteenth
+	constexpr std::uint32_t firstConstant = 200; // Four of them. The engine's shaders end at 114, converted glowing materials have theirs from 221 on.
 
 	// Nothing for a shader without a lightmap or a reflection, or that reads differently than expected
 	inline std::optional<ModelMaterial::Tokens> Improve(const std::uint32_t* tokens, std::size_t count)

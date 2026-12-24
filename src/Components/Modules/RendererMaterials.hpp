@@ -32,9 +32,9 @@ namespace Components::RendererMaterials
 	class Pair final : public IDirect3DPixelShader9
 	{
 	public:
-		// Takes over the references. The last is for a floor that reflects and may be missing.
-		Pair(IDirect3DPixelShader9* original_, IDirect3DPixelShader9* improved_, IDirect3DPixelShader9* reflecting_, Kind kind_)
-			: kind(kind_), original(original_), improved(improved_), reflecting(reflecting_)
+		// Takes over the references. The third is for a floor that reflects and may be missing.
+		Pair(IDirect3DPixelShader9* original_, IDirect3DPixelShader9* improved_, IDirect3DPixelShader9* reflecting_, Kind kind_, bool readsGrain_)
+			: kind(kind_), readsGrain(readsGrain_), original(original_), improved(improved_), reflecting(reflecting_)
 		{
 			const std::unique_lock lock(mutex);
 			pairs.insert(this);
@@ -83,6 +83,7 @@ namespace Components::RendererMaterials
 		IDirect3DPixelShader9* GetReflecting() const { return reflecting; }
 
 		const Kind kind;
+		const bool readsGrain;
 
 	private:
 		~Pair()
@@ -141,6 +142,7 @@ namespace Components::RendererMaterials
 		const auto count = ModelMaterial::Count(tokens);
 		std::optional<ModelMaterial::Tokens> code;
 		auto kind = Kind::Model;
+		bool readsGrain = true;
 
 		if (auto model = ModelMaterial::Improve(tokens, count))
 		{
@@ -149,6 +151,7 @@ namespace Components::RendererMaterials
 			if (!code)
 			{
 				code = std::move(model->tokens);
+				readsGrain = false;
 			}
 		}
 		else if (auto wall = SurfaceDetail::Improve(tokens, count))
@@ -160,6 +163,7 @@ namespace Components::RendererMaterials
 		{
 			code = SoftEffects::Improve(tokens, count);
 			kind = Kind::Effect;
+			readsGrain = false;
 		}
 
 		if (code && SUCCEEDED(device->CreatePixelShader(reinterpret_cast<const DWORD*>(code->data()), &improved)))
@@ -172,7 +176,7 @@ namespace Components::RendererMaterials
 				reflecting = nullptr;
 			}
 
-			*shader = new Pair(*shader, improved, reflecting, kind);
+			*shader = new Pair(*shader, improved, reflecting, kind, readsGrain);
 			++(kind == Kind::Wall ? walls : kind == Kind::Model ? models : effects);
 		}
 
@@ -299,7 +303,7 @@ namespace Components::RendererMaterials
 					return device->SetPixelShader(pair->GetReflecting());
 				}
 
-				if (isImproved && !isEffect)
+				if (isImproved && pair->readsGrain)
 				{
 					// The engine may have emptied the unit since the last one
 					device->SetTexture(SurfaceDetail::unit, hasGrain ? grain : noGrain);

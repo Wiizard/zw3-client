@@ -304,8 +304,84 @@ namespace
 		for (int y = 210; y < 290; ++y) for (int x = 200; x < 200 + 11 * 12 - 2; ++x) trail = std::max({ trail, std::abs(output.Channel(x, y, 16) - 90), std::abs(output.Channel(x, y, 0) - 90) });
 		std::printf("        behind something that moves: %d of 255 left, its own colour %d instead of 220\n", trail, output.Channel(200 + 11 * 12 + 30, 250, 16));
 		Check(trail <= 3 && std::abs(output.Channel(200 + 11 * 12 + 30, 250, 16) - 220) <= 3, "what moves leaves no trail");
+
+		// Thin things are kept longer, so sparks and wires that move are the hard case
+		for (const int step : { 1, 3, 12 })
+		{
+			stage.pass.Forget();
+			for (int frame = 0; frame < 30; ++frame)
+			{
+				input = Image(depthWidth, depthHeight, Rgb(90, 90, 90));
+				for (int y = 200; y < 300; ++y) for (int x = 200 + frame * step; x < 203 + frame * step; ++x) input.At(x, y) = Rgb(220, 220, 220);
+				output = stage.Run(input, settings, nullptr, D3DMULTISAMPLE_NONE, view);
+			}
+			trail = 0;
+			for (int y = 210; y < 290; ++y) for (int x = 150; x < 200 + 26 * step; ++x) trail = std::max(trail, std::abs(output.Channel(x, y, 8) - 90));
+			std::printf("        behind a thin bar that moves %d pixels a frame: %d of 255 left after three frames\n", step, trail);
+			Check(trail <= 16, "a thin thing that moves leaves next to nothing");
+		}
 		stage.pass.Forget();
 		view.depth->Release();
+	}
+
+	// Two door leaves with a gap thinner than a pixel between them, and the wall behind it. Nothing moves, so nothing may flicker.
+	void TestDoorGap(Stage& stage, const PostFxPass::Settings& off, bool isLight, const char* folder)
+	{
+		constexpr float distance = 150.0f, unit = 2.0f * tangentX * distance / depthWidth;
+		auto settings = off;
+		settings.isLight = isLight;
+		settings.isCalm = true;
+		settings.isAntialiased = true;
+		settings.sharpen = 0.5f;
+		settings.clarity = 0.6f;
+
+		for (const bool isShaded : { false, true }) for (const int behind : { 20, 200 })
+		{
+			settings.occlusion = settings.contact = isShaded ? 0.6f : 0.0f;
+			stage.pass.Forget();
+			std::vector<int> low(depthWidth * depthHeight, 255), high(depthWidth * depthHeight, 0);
+
+			for (int frame = 1; frame <= 40; ++frame)
+			{
+				const float shiftX = Halton(frame % 8 + 1, 2) - 0.5f, shiftY = Halton(frame % 8 + 1, 3) - 0.5f;
+				// It leans a little and so passes every place within a pixel
+				const auto isGap = [&](float x, float y) { return std::abs(x + shiftX * unit + (y - shiftY * unit) * 0.02f) < unit * 0.3f; };
+				PostFxPass::View view;
+				view.tangentX = tangentX;
+				view.tangentY = tangentY;
+				view.depth = DepthTexture(stage.device, [&](float x, float y) { return isGap(x * distance, y * distance) ? distance + 12.0f : distance; });
+				SetPrevious(view, 0.0f);
+				Image image(depthWidth, depthHeight);
+				for (int y = 0; y < depthHeight; ++y) for (int x = 0; x < depthWidth; ++x)
+				{
+					const int value = isGap((x + 0.5f - depthWidth / 2) * unit, (depthHeight / 2 - y - 0.5f) * unit) ? behind : 110;
+					image.At(x, y) = Rgb(value, value, value);
+				}
+				const auto output = stage.Run(image, settings, nullptr, D3DMULTISAMPLE_NONE, view);
+				view.depth->Release();
+				if (frame == 40 && folder && isShaded) output.Save(std::string(folder) + (behind < 110 ? "\\gap-dark.bmp" : "\\gap-bright.bmp"));
+				if (frame > 24) for (int y = 100; y < depthHeight - 100; ++y) for (int x = depthWidth / 2 - 20; x < depthWidth / 2 + 20; ++x)
+				{
+					auto &least = low[y * depthWidth + x], &most = high[y * depthWidth + x];
+					least = std::min(least, output.Channel(x, y, 8));
+					most = std::max(most, output.Channel(x, y, 8));
+				}
+			}
+
+			double sum = 0;
+			int worst = 0, rows = 0;
+			for (int y = 100; y < depthHeight - 100; ++y, ++rows)
+			{
+				int change = 0;
+				for (int x = depthWidth / 2 - 20; x < depthWidth / 2 + 20; ++x) change = std::max(change, high[y * depthWidth + x] - low[y * depthWidth + x]);
+				sum += change;
+				worst = std::max(worst, change);
+			}
+			std::printf("        a gap of %d in a door of 110%s: changes by %.1f of 255, at worst %d\n", behind, isShaded ? ", with shadows" : "", sum / rows, worst);
+			Check(sum / rows < 12.0, "the gap of a door does not flicker");
+		}
+
+		stage.pass.Forget();
 	}
 
 	void TestLutParser()
@@ -464,6 +540,7 @@ int main(int argc, char** argv)
 	}
 
 	for (const bool isLight : { false, true }) TestCalm(stage, off, isLight, argc > 1 && !isLight ? argv[1] : nullptr);
+	for (const bool isLight : { false, true }) TestDoorGap(stage, off, isLight, argc > 1 && !isLight ? argv[1] : nullptr);
 
 	// The defaults of the dvars in PostFx.cpp
 	PostFxPass::Settings usual{};
@@ -508,7 +585,8 @@ int main(int argc, char** argv)
 		constexpr float eye = 60.0f, wall = 400.0f, wallTop = 90.0f;
 		const auto depthAt = [](float x, float y) -> float
 		{
-			if (x > 0.35f && y < -0.25f) return 12.0f;
+			// The engine marks the gun with a negative distance. The front of a long one is far away and has grooves.
+			if (x > 0.35f && y < -0.25f) return x > 0.5f ? -12.0f : static_cast<int>(x * 60.0f) % 2 ? -30.0f : -36.0f;
 			const float floorDepth = y < 0 ? eye / -y : 1e9f;
 			const float box = 250.0f;
 			if (std::abs(x * box) < 25 && y * box < -20 && floorDepth > box) return box;
@@ -533,6 +611,10 @@ int main(int argc, char** argv)
 		Check(corner <= 98 && corner >= 40, "the corner of wall and floor gets darker, not black");
 		Check(openWall >= 107 && openFloor >= 107, "open surfaces do not shade themselves");
 		Check(at(shaded, 0.6f, -0.4f) == 110 && at(shaded, 0.0f, 0.4f) == 110, "the gun and the sky are not shaded");
+		int front = 255;
+		for (int n = 0; n < 55; ++n) front = std::min(front, at(shaded, 0.37f + static_cast<float>(n) * 0.002f, -0.4f));
+		std::printf("        front of a long gun: %d at the darkest\n", front);
+		Check(front == 110, "nor is the front of a long gun");
 		int noise = 0;
 		{
 			const auto p = pixel(-0.6f, 0.1f);

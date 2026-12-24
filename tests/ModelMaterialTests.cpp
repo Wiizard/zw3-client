@@ -42,8 +42,8 @@ namespace
 	};
 
 	// A round surface seen from the front, lit from the front, with the plain sunless shader 00a782e8.
-	// Returns the red channel along its middle.
-	std::vector<int> Draw(IDirect3DDevice9* device, const ModelMaterial::Tokens& code, int gloss, float ambient, float lightStrength, int probe)
+	// The light around is weaker by a factor on the left. Returns the red channel along its middle.
+	std::vector<int> Draw(IDirect3DDevice9* device, const ModelMaterial::Tokens& code, int gloss, float ambient, float lightStrength, int probe, float left = 1.0f)
 	{
 		constexpr int size = 256;
 		const D3DVERTEXELEMENT9 elements[] = {
@@ -94,9 +94,10 @@ namespace
 		}
 
 		D3DLOCKED_BOX box{};
-		device->CreateVolumeTexture(1, 1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &volume, nullptr);
+		device->CreateVolumeTexture(2, 1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &volume, nullptr);
 		volume->LockBox(0, &box, nullptr, 0);
-		*static_cast<std::uint32_t*>(box.pBits) = 0xFF000000 | grey(static_cast<int>(ambient * 255.0f));
+		static_cast<std::uint32_t*>(box.pBits)[0] = 0xFF000000 | grey(static_cast<int>(ambient * left * 255.0f));
+		static_cast<std::uint32_t*>(box.pBits)[1] = 0xFF000000 | grey(static_cast<int>(ambient * 255.0f));
 		volume->UnlockBox(0);
 
 		const float constants[][5] = { { 0, 0, 0, 0, 0 }, { 3, 0.1f, 0.1f, 0.1f, 0 }, { 5, 1, 1, 1, 1 }, { 17, 0, 0, -1, 0 }, { 18, 0, 0, 0, 0 }, { 19, lightStrength, lightStrength, lightStrength, 0 } };
@@ -173,6 +174,11 @@ namespace
 		const int was = reflection(before, 0.175f), dark = reflection(after->tokens, 0.02f), same = reflection(after->tokens, 0.175f), bright = reflection(after->tokens, 0.6f);
 		std::printf("        reflection %d -> %d in the dark, %d in normal light, %d in bright light\n", was, dark, same, bright);
 		Check(dark < was && std::abs(same - was) <= 3 && bright > was, "a reflection follows the light around");
+
+		// A gun turns with the view, so what it reflects must not depend on where its surface points
+		const auto row = Draw(device, after->tokens, 170, 0.35f, 0, 120, 0.1f);
+		std::printf("        with light from one side: reflection %d on the dark side, %d on the bright one\n", row[64], row[192]);
+		Check(std::abs(row[64] - row[192]) <= 3, "a reflection stays the same when the surface turns");
 	}
 }
 

@@ -178,6 +178,7 @@ namespace Components
 			SUN_MASK,
 			SUN_BLUR,
 			ATMOSPHERE,
+			ATMOSPHERE_LIGHT,
 			BLOOM_PREFILTER,
 			BLOOM_DOWN,
 			BLOOM_UP,
@@ -304,7 +305,7 @@ namespace Components
 			this->owner = device;
 			this->targetDesc = desc;
 
-			const std::uint8_t* const code[SHADER_COUNT] =
+			const std::uint8_t* const code[] =
 			{
 				PostFxShaders::occlusion,
 				PostFxShaders::occlusionLight,
@@ -316,6 +317,7 @@ namespace Components
 				PostFxShaders::sunMask,
 				PostFxShaders::sunBlur,
 				PostFxShaders::atmosphere,
+				PostFxShaders::atmosphereLight,
 				PostFxShaders::bloomPrefilter,
 				PostFxShaders::bloomDown,
 				PostFxShaders::bloomUp,
@@ -325,6 +327,7 @@ namespace Components
 				PostFxShaders::composite,
 				PostFxShaders::compositeLight,
 			};
+			static_assert(std::size(code) == SHADER_COUNT);
 
 			const unsigned int halfWidth = std::max(desc.Width / 2, 1u);
 			const unsigned int halfHeight = std::max(desc.Height / 2, 1u);
@@ -532,7 +535,7 @@ namespace Components
 			return true;
 		}
 
-		const Target& DrawTemporal(const Settings& settings, const View& view)
+		const Target& DrawTemporal(const Settings& settings, const View& view, const Target& image)
 		{
 			auto* const d = this->owner;
 			const Target& last = this->history[this->newest];
@@ -542,12 +545,12 @@ namespace Components
 			if (this->hasHistory && view.hasPrevious)
 			{
 				d->SetTexture(historySampler, last.texture);
-				this->DrawQuad(settings.isLight ? TEMPORAL_LIGHT : TEMPORAL, next, this->scene);
+				this->DrawQuad(settings.isLight ? TEMPORAL_LIGHT : TEMPORAL, next, image);
 				d->SetTexture(historySampler, nullptr);
 			}
 			else
 			{
-				d->StretchRect(this->scene.surface, nullptr, next.surface, nullptr, D3DTEXF_NONE);
+				d->StretchRect(image.surface, nullptr, next.surface, nullptr, D3DTEXF_NONE);
 			}
 
 			this->hasHistory = true;
@@ -680,9 +683,30 @@ namespace Components
 
 			const Target* image = &this->scene;
 
-			if (settings.isCalm && view.depth && this->PrepareHistory())
+			const float clarity = this->levels > 0 ? settings.clarity : 0.0f;
+
+			if (clarity > 0.0f || (settings.fog > 0.0f && view.depth && this->levels > 0))
 			{
-				image = &this->DrawTemporal(settings, view);
+				this->DrawHaze(*image);
+			}
+
+			const bool isCalm = settings.isCalm && view.depth && this->PrepareHistory();
+			const bool isOnePass = settings.isLight && settings.isAntialiased;
+			const bool hasAtmosphere = this->PrepareAtmosphere(settings, view, *image);
+			IDirect3DTexture9* const occlusionTexture = hasAtmosphere && (settings.occlusion > 0.0f || settings.contact > 0.0f) ? this->occlusion.texture : nullptr;
+
+			// The depth moves with the picture, so what is made from it has to be calmed as well
+			if (hasAtmosphere && (isCalm || !isOnePass))
+			{
+				this->DrawQuad(settings.isLight ? ATMOSPHERE_LIGHT : ATMOSPHERE, this->lit, *image, occlusionTexture);
+				image = &this->lit;
+			}
+
+			this->SetView(view);
+
+			if (isCalm)
+			{
+				image = &this->DrawTemporal(settings, view, *image);
 			}
 			else
 			{
@@ -699,23 +723,6 @@ namespace Components
 				this->DrawQuad(MIRROR_BLUR, this->mirrorBlur, this->mirror);
 			}
 
-			const float clarity = this->levels > 0 ? settings.clarity : 0.0f;
-
-			if (clarity > 0.0f || (settings.fog > 0.0f && view.depth && this->levels > 0))
-			{
-				this->DrawHaze(*image);
-			}
-
-			const bool hasAtmosphere = this->PrepareAtmosphere(settings, view, *image);
-			const bool isOnePass = settings.isLight && settings.isAntialiased;
-			IDirect3DTexture9* const occlusionTexture = hasAtmosphere && (settings.occlusion > 0.0f || settings.contact > 0.0f) ? this->occlusion.texture : nullptr;
-
-			if (hasAtmosphere && !isOnePass)
-			{
-				this->DrawQuad(ATMOSPHERE, this->lit, *image, occlusionTexture);
-				image = &this->lit;
-			}
-
 			IDirect3DTexture9* bloom = nullptr;
 
 			if (settings.bloom > 0.0f && this->levels > 0)
@@ -723,7 +730,8 @@ namespace Components
 				bloom = this->DrawBloom(settings, *image);
 			}
 
-			if (settings.isAntialiased && !isOnePass)
+			// Frames put together have smooth edges already. Looking for edges in them flickers on lines thinner than a pixel.
+			if (settings.isAntialiased && !isOnePass && !isCalm)
 			{
 				this->DrawQuad(AA_EDGES, this->edges, *image);
 				this->DrawQuad(AA_WEIGHTS, this->weights, this->edges);
@@ -746,7 +754,7 @@ namespace Components
 
 			if (isOnePass)
 			{
-				const float calm[4] = { image == &this->scene ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0f };
+				const float calm[4] = { isCalm ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
 				device->SetPixelShaderConstantF(14, calm, 1);
 				device->SetTexture(glowSampler, bloom);
 				this->DrawQuad(COMPOSITE_LIGHT, target, desc.Width, desc.Height, *image, occlusionTexture);

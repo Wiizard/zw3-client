@@ -14,7 +14,7 @@
 // distance that would have to fit every map. On average it leaves the brightness as it is.
 namespace Components::SurfaceDetail
 {
-	constexpr std::uint32_t unit = 15; // The engine's shaders for walls and models use none above the tenth
+	constexpr std::uint32_t unit = 13; // The engine's shaders use none above the tenth, converted glowing materials the fifteenth
 	constexpr std::uint32_t size = 512;
 	constexpr std::uint32_t levelCount = 10;
 	constexpr float repeats = 7.0f; // Within one image

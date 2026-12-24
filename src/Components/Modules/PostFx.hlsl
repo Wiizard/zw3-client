@@ -59,8 +59,10 @@ float3 Source(float2 uv)
 
 float Depth(float2 uv)
 {
-	// The engine writes the player's gun with a negative distance
-	const float depth = abs(tex2Dlod(depthMap, float4(uv, 0.0, 0.0)).r);
+	// The engine writes the player's gun with a negative distance. A long one reaches beyond where the world
+	// begins, and must not be taken for a part of it.
+	const float there = tex2Dlod(depthMap, float4(uv, 0.0, 0.0)).r;
+	const float depth = there < 0.0 ? min(-there, viewControl.z * 0.99) : there;
 
 	// Where nothing was drawn is the sky
 	return depth > 0.001 ? depth : 1000000.0;
@@ -232,6 +234,13 @@ float3 History(float2 uv)
 	return max(sum.rgb / sum.a, 0.0);
 }
 
+// Whether the last picture has a colour of this range there
+float Fits(float2 at, float3 least, float3 most)
+{
+	const float3 there = ToYcc(tex2Dlod(historyMap, float4(at, 0.0, 0.0)).rgb);
+	return all(there >= least && there <= most);
+}
+
 // The light one looks at the four neighbours beside the pixel instead of all eight
 float4 AddUp(float2 uv, uniform bool isLight)
 {
@@ -280,30 +289,55 @@ float4 AddUp(float2 uv, uniform bool isLight)
 	const float count = isLight ? 5.0 : 9.0;
 	const float3 mean = sum / count;
 	const float3 spread = sqrt(max(squares / count - mean * mean, 0.0)) * 1.25;
+	const float3 least = low - 0.03, most = high + 0.03;
 	low = max(low, mean - spread);
 	high = min(high, mean + spread);
 
 	const float moved = length((before - uv) * sourceTexel.zw);
 	float3 past = 0.0;
+	float kept = 0.0; // For how long it has looked like this, in thirds
 
 	[branch] if (moved < 0.01)
 	{
-		past = tex2Dlod(historyMap, float4(uv, 0.0, 0.0)).rgb;
+		const float4 here = tex2Dlod(historyMap, float4(uv, 0.0, 0.0));
+		past = here.rgb;
+		kept = here.a;
 	}
 	else
 	{
 		past = History(before);
+		kept = tex2Dlod(historyMap, float4(before, 0.0, 0.0)).a;
 	}
 
-	const float3 last = clamp(ToYcc(past), low, high);
-	float weight = lerp(0.1, 0.2, saturate(moved / 24.0));
+	past = ToYcc(past);
+	float3 last = clamp(past, low, high);
+	float known = min(kept + 0.34, 1.0);
+
+	// Something thinner than a pixel, such as the gap of a door, is missing in some frames altogether. It is kept for up to
+	// three of them where it was before and the last picture on both sides of it looks like this one. What moves is wider,
+	// or was not there for long, and has to go at once.
+	[branch] if (any(abs(past - last) > 0.004))
+	{
+		known = 0.0;
+
+		[branch] if (kept > 0.17)
+		{
+			const float isThin = max(Fits(before + float2(-2.0, 0.0) * t, least, most) * Fits(before + float2(2.0, 0.0) * t, least, most),
+				Fits(before + float2(0.0, -2.0) * t, least, most) * Fits(before + float2(0.0, 2.0) * t, least, most));
+			last = lerp(last, past, isThin);
+			known = (kept - 0.33) * isThin;
+		}
+	}
+
+	// What stands still for a while may take its time
+	const float weight = lerp(lerp(0.1, 0.05, step(0.9, kept) * step(moved, 0.01)), 0.2, saturate(moved / 24.0));
 
 	// A single bright frame counts for less, or lamps behind a fence would flicker
 	const float now = weight / (1.0 + center.x);
 	const float then = (1.0 - weight) / (1.0 + last.x);
 	const float isOutside = any(before != saturate(before));
 
-	return float4(FromYcc(lerp(lerp(last, center, now / (now + then)), center, isOutside)), 1.0);
+	return float4(FromYcc(lerp(lerp(last, center, now / (now + then)), center, isOutside)), known);
 }
 
 float4 Temporal(float2 uv : TEXCOORD0) : COLOR
@@ -525,6 +559,11 @@ float3 AddAtmosphere(float2 uv, float3 color, uniform bool isLight)
 float4 Atmosphere(float2 uv : TEXCOORD0) : COLOR
 {
 	return float4(AddAtmosphere(uv, Source(uv), false), 1.0);
+}
+
+float4 AtmosphereLight(float2 uv : TEXCOORD0) : COLOR
+{
+	return float4(AddAtmosphere(uv, Source(uv), true), 1.0);
 }
 
 // ---- Bloom ----
@@ -954,20 +993,19 @@ float4 Composite(float2 uv : TEXCOORD0) : COLOR
 
 sampler2D glowMap : register(s6);
 
-// sourceMap is the scene as the engine drew it, secondMap the occlusion
+// sourceMap is the scene as the engine drew it and secondMap the occlusion, or sourceMap is the calm picture that has all of it
 float4 CompositeLight(float2 uv : TEXCOORD0) : COLOR
 {
-	float3 smooth = 0.0;
+	float3 color = 0.0;
 
 	[branch] if (calmControl.x > 0.0)
 	{
-		smooth = Sharpen(uv, Source(uv));
+		color = Sharpen(uv, Source(uv));
 	}
 	else
 	{
-		smooth = Smooth(uv);
+		color = AddAtmosphere(uv, Smooth(uv), true);
 	}
 
-	const float3 color = AddAtmosphere(uv, smooth, true);
 	return float4(Finish(uv, color, tex2Dlod(glowMap, float4(uv, 0.0, 0.0)).rgb), 1.0);
 }

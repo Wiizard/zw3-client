@@ -57,6 +57,7 @@ $passes = @(
 	@('SunMask', 'ps_3_0'),
 	@('SunBlur', 'ps_3_0'),
 	@('Atmosphere', 'ps_3_0'),
+	@('AtmosphereLight', 'ps_3_0'),
 	@('BloomPrefilter', 'ps_3_0'),
 	@('BloomDown', 'ps_3_0'),
 	@('BloomUp', 'ps_3_0'),

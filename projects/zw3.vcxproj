@@ -323,6 +323,7 @@
     <ClInclude Include="..\src\Components\Modules\ModelMaterial.hpp" />
     <ClInclude Include="..\src\Components\Modules\ReflectionProbe.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererMaterials.hpp" />
+    <ClInclude Include="..\src\Components\Modules\SurfaceDetail.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererPicmip.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererReflections.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererSceneDepth.hpp" />
@@ -330,7 +331,9 @@
     <ClInclude Include="..\src\Components\Modules\RendererShadowSampler.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererShadowSize.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererShadowSoftness.hpp" />
+    <ClInclude Include="..\src\Components\Modules\RendererQuality.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererUpgrades.hpp" />
+    <ClInclude Include="..\src\Components\Modules\RendererTextureFilter.hpp" />
     <ClInclude Include="..\src\Components\Modules\ReviveFx.hpp" />
     <ClInclude Include="..\src\Components\Modules\ReviveFxShaders.hpp" />
     <ClInclude Include="..\src\Components\Modules\Rumble.hpp" />

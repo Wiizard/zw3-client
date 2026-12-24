@@ -237,7 +237,10 @@ int main(int argc, char** argv)
 	PostFxPass::Settings off{};
 	off.isAntialiased = false;
 
+	for (const bool isLight : { false, true })
 	{
+		off.isLight = isLight;
+		std::printf("  %s quality\n", isLight ? "light" : "full");
 		// Every value of grey, and an alpha the pass must not touch
 		Image ramp(256, 64);
 		for (int y = 0; y < 64; ++y) for (int x = 0; x < 256; ++x) ramp.At(x, y) = (Rgb(x, x, x) & 0xFFFFFF) | 0x40000000;
@@ -254,7 +257,10 @@ int main(int argc, char** argv)
 		Check(isAlphaKept, "the target's alpha stays");
 	}
 
+	for (const bool isLight : { false, true })
 	{
+		off.isLight = isLight;
+		std::printf("  %s quality\n", isLight ? "light" : "full");
 		// A nearly horizontal and a nearly vertical edge, compared with the coverage they should have
 		for (const bool isSteep : { false, true })
 		{
@@ -285,7 +291,10 @@ int main(int argc, char** argv)
 		}
 	}
 
+	for (const bool isLight : { false, true })
 	{
+		off.isLight = isLight;
+		std::printf("  %s quality\n", isLight ? "light" : "full");
 		Image spot(512, 512);
 		for (int y = 240; y < 272; ++y) for (int x = 240; x < 272; ++x) spot.At(x, y) = Rgb(255, 255, 255);
 		auto settings = off;
@@ -302,6 +311,8 @@ int main(int argc, char** argv)
 		std::printf("        a sky of 205 becomes %d\n", sky.Channel(256, 256, 8));
 		Check(sky.Channel(256, 256, 8) < 245, "a bright sky does not burn out");
 	}
+
+	off.isLight = false;
 
 	{
 		PostFxLut swapped;
@@ -347,7 +358,11 @@ int main(int argc, char** argv)
 	usual.contact = 0.6f;
 	usual.shafts = 0.25f;
 
+	for (const bool isLight : { false, true })
 	{
+		off.isLight = isLight;
+		std::printf("  %s quality\n", isLight ? "light" : "full");
+		usual.isLight = isLight;
 		// A floor 60 units below the eye, a wall 400 units ahead that ends in the sky, a box on the floor
 		// and the gun close to the camera
 		constexpr float eye = 60.0f, wall = 400.0f, wallTop = 90.0f;
@@ -431,7 +446,7 @@ int main(int argc, char** argv)
 		Check(at(unlit, 0.0f, 0.18f) == 50, "no shafts while the sun is behind the camera");
 		Check(below >= 58 && below > aside && aside <= 56, "light reaches over the wall below the sun");
 
-		if (argc > 1)
+		if (argc > 1 && !isLight)
 		{
 			shaded.Save(std::string(argv[1]) + "\\occlusion.bmp");
 			touched.Save(std::string(argv[1]) + "\\contact.bmp");
@@ -444,6 +459,8 @@ int main(int argc, char** argv)
 		depth->Release();
 	}
 
+	off.isLight = usual.isLight = false;
+
 	const auto room = Room();
 	const auto graded = stage.Run(room, usual);
 	{
@@ -451,6 +468,24 @@ int main(int argc, char** argv)
 		for (std::size_t i = 0; i < room.pixels.size(); ++i) { before += room.pixels[i] >> 8 & 0xFF; after += graded.pixels[i] >> 8 & 0xFF; }
 		std::printf("        mean green of the dark room: %.1f before, %.1f after\n", before / room.pixels.size(), after / room.pixels.size());
 		Check(after > before * 0.75 && after < before * 1.15, "the defaults keep a dark map playable");
+
+		auto settings = usual;
+		settings.isLight = true;
+		const auto light = stage.Run(room, settings);
+		double change = 0, brightness = 0;
+		for (std::size_t i = 0; i < room.pixels.size(); ++i)
+		{
+			const int one = light.pixels[i] >> 8 & 0xFF, other = graded.pixels[i] >> 8 & 0xFF;
+			change += std::abs(one - other);
+			brightness += one;
+		}
+		std::printf("        light quality: mean green %.1f, a pixel differs by %.2f\n", brightness / room.pixels.size(), change / room.pixels.size());
+		Check(std::abs(brightness - after) < after * 0.02 && change < after * 0.05, "the light quality looks like the full one");
+
+		if (argc > 1)
+		{
+			light.Save(std::string(argv[1]) + "\\after-light.bmp");
+		}
 	}
 
 	if (SUCCEEDED(d3d->CheckDeviceMultiSampleType(0, D3DDEVTYPE_HAL, D3DFMT_A8R8G8B8, TRUE, D3DMULTISAMPLE_4_SAMPLES, nullptr)))
@@ -488,14 +523,15 @@ int main(int argc, char** argv)
 		}
 		const float corners[] = { -1, 1, 0, 0, 0, 1, 1, 0, 1, 0, -1, -1, 0, 0, 1, 1, -1, 0, 1, 1 };
 		int wrong = 0, wrongSlot = -1;
-		for (int round = 0; round < 6; ++round) for (DWORD slot = 0; slot < 6; ++slot)
+		for (int round = 0; round < 6; ++round) for (DWORD slot = 0; slot < 7; ++slot)
 		{
 			// A shadow map one frame, another texture in the next, as the sun's and the normal maps are
 			device->SetRenderTarget(0, target);
-			for (DWORD i = 0; i < 6; ++i) device->SetTexture(i, round % 2 ? static_cast<IDirect3DBaseTexture9*>(shadow) : textures[(i + round) % 4]);
+			for (DWORD i = 0; i < 7; ++i) device->SetTexture(i, round % 2 ? static_cast<IDirect3DBaseTexture9*>(shadow) : textures[(i + round) % 4]);
+			usual.isLight = round % 3 == 0;
 			device->BeginScene();
 			stage.pass.Draw(device, usual, nullptr, round);
-			for (DWORD i = 0; i < 6; ++i) device->SetTexture(i, textures[(i + round + 1) % 4]);
+			for (DWORD i = 0; i < 7; ++i) device->SetTexture(i, textures[(i + round + 1) % 4]);
 			stage.pass.Draw(device, usual, nullptr, round);
 			// ps_2_0: dcl t0.xy, dcl_2d s<slot>, texld r0, t0, s<slot>, mov oC0, r0
 			const DWORD code[] = { 0xFFFF0200, 0x0200001F, 0x80000000, 0xB0030000, 0x0200001F, 0x90000000, 0xA00F0800 | slot,
@@ -521,9 +557,9 @@ int main(int argc, char** argv)
 			copy->UnlockRect();
 			if (seen != colors[(slot + round + 1) % 4]) { ++wrong; wrongSlot = static_cast<int>(slot); }
 		}
-		std::printf("        wrong textures after the pass: %d of 36 (slot %d)\n", wrong, wrongSlot);
+		std::printf("        wrong textures after the pass: %d of 42 (slot %d)\n", wrong, wrongSlot);
 		Check(wrong == 0, "the game's textures are bound again, for the driver too");
-		for (DWORD i = 0; i < 6; ++i) device->SetTexture(i, nullptr);
+		for (DWORD i = 0; i < 7; ++i) device->SetTexture(i, nullptr);
 		IDirect3DSurface9* back = nullptr;
 		device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back);
 		device->SetRenderTarget(0, back);
@@ -559,7 +595,8 @@ int main(int argc, char** argv)
 		stage.device->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &start);
 		stage.device->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &end);
 		struct Load { const char* name; PostFxPass::Settings settings; };
-		std::vector<Load> loads{ { "everything", usual } };
+		std::vector<Load> loads{ { "everything", usual }, { "everything in light quality", usual } };
+		loads.back().settings.isLight = true;
 		loads.push_back({ "without the depth effects", usual });
 		loads.back().settings.occlusion = loads.back().settings.contact = loads.back().settings.shafts = loads.back().settings.fog = 0.0f;
 		loads.push_back({ "occlusion alone", off });

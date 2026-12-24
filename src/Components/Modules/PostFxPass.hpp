@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 
@@ -17,6 +18,8 @@ namespace Components
 		struct Settings
 		{
 			bool isAntialiased = true;
+			// The same effects in fewer passes with fewer samples, for weak graphics chips
+			bool isLight = false;
 			float bloom = 0.0f;
 			float bloomThreshold = 0.7f;
 			float sharpen = 0.0f;
@@ -141,6 +144,7 @@ namespace Components
 		enum Shader
 		{
 			OCCLUSION,
+			OCCLUSION_LIGHT,
 			OCCLUSION_BLUR,
 			SUN_MASK,
 			SUN_BLUR,
@@ -152,6 +156,7 @@ namespace Components
 			AA_WEIGHTS,
 			AA_BLEND,
 			COMPOSITE,
+			COMPOSITE_LIGHT,
 			SHADER_COUNT,
 		};
 
@@ -159,7 +164,8 @@ namespace Components
 		static constexpr DWORD depthSampler = 3;
 		static constexpr DWORD shaftSampler = 4;
 		static constexpr DWORD hazeSampler = 5;
-		static constexpr DWORD samplerCount = 6;
+		static constexpr DWORD glowSampler = 6;
+		static constexpr DWORD samplerCount = 7;
 		static constexpr unsigned int minLevelSize = 8;
 		// How much of the wider glow each level adds to the one below
 		static constexpr float bloomSpread = 0.75f;
@@ -265,6 +271,7 @@ namespace Components
 			const std::uint8_t* const code[SHADER_COUNT] =
 			{
 				PostFxShaders::occlusion,
+				PostFxShaders::occlusionLight,
 				PostFxShaders::occlusionBlur,
 				PostFxShaders::sunMask,
 				PostFxShaders::sunBlur,
@@ -276,6 +283,7 @@ namespace Components
 				PostFxShaders::aaWeights,
 				PostFxShaders::aaBlend,
 				PostFxShaders::composite,
+				PostFxShaders::compositeLight,
 			};
 
 			const unsigned int halfWidth = std::max(desc.Width / 2, 1u);
@@ -438,21 +446,38 @@ namespace Components
 			this->DrawQuad(shader, target.surface, target.width, target.height, source, second);
 		}
 
+		// The levels add up to the glow of a large bright area. One less must not dim it
+		[[nodiscard]] float BloomScale(const Settings& settings) const
+		{
+			if (!settings.isLight || this->levels < 2)
+			{
+				return 1.0f;
+			}
+
+			const float last = std::pow(bloomSpread, static_cast<float>(this->levels));
+			return (1.0f - last) / (1.0f - last / bloomSpread);
+		}
+
 		IDirect3DTexture9* DrawBloom(const Settings& settings, const Target& image)
 		{
 			const float control[4] = { settings.bloomThreshold, std::max(settings.bloomThreshold * 0.5f, 0.01f), bloomSpread, 0.0f };
 			this->owner->SetPixelShaderConstantF(1, control, 1);
 
-			this->DrawQuad(BLOOM_PREFILTER, this->down[0], image);
+			// The light quality leaves the largest level out, its reads lie twice as far apart instead
+			const unsigned int first = settings.isLight && this->levels > 1 ? 1 : 0;
+			Target source = image;
+			source.width >>= first;
+			source.height >>= first;
+			this->DrawQuad(BLOOM_PREFILTER, this->down[first], source);
 
-			for (unsigned int i = 1; i < this->levels; ++i)
+			for (unsigned int i = first + 1; i < this->levels; ++i)
 			{
 				this->DrawQuad(BLOOM_DOWN, this->down[i], this->down[i - 1]);
 			}
 
 			const Target* wider = &this->down[this->levels - 1];
 
-			for (unsigned int i = this->levels - 1; i-- > 0;)
+			for (unsigned int i = this->levels - 1; i-- > first;)
 			{
 				this->DrawQuad(BLOOM_UP, this->up[i], *wider, this->down[i].texture);
 				wider = &this->up[i];
@@ -461,19 +486,22 @@ namespace Components
 			return wider->texture;
 		}
 
-		// Occlusion, light shafts and ground fog. True when the picture is in lit afterwards.
-		bool DrawAtmosphere(const Settings& settings, const View& view)
+		// Occlusion, light shafts and ground fog. The pass that adds them to the picture finds them bound afterwards, with every strength
+		// at 0 when there is nothing to add. False in that case.
+		bool PrepareAtmosphere(const Settings& settings, const View& view)
 		{
 			const bool hasShafts = settings.shafts > 0.0f && view.sunVisibility > 0.0f;
 			const bool hasFog = settings.fog > 0.0f && this->levels > 0;
 			const bool hasOcclusion = settings.occlusion > 0.0f || settings.contact > 0.0f;
+			auto* const d = this->owner;
 
 			if (!view.depth || (!hasShafts && !hasFog && !hasOcclusion))
 			{
+				constexpr float nothing[6][4] = {};
+				d->SetPixelShaderConstantF(5, &nothing[0][0], 6);
 				return false;
 			}
 
-			auto* const d = this->owner;
 			const float width = static_cast<float>(this->targetDesc.Width);
 			const float height = static_cast<float>(this->targetDesc.Height);
 			const float constants[6][4] =
@@ -494,7 +522,7 @@ namespace Components
 				const float across[4] = { 1.0f / static_cast<float>(this->occlusion.width), 0.0f, 0.0f, 0.0f };
 				const float along[4] = { 0.0f, 1.0f / static_cast<float>(this->occlusion.height), 0.0f, 0.0f };
 
-				this->DrawQuad(OCCLUSION, this->occlusion, this->scene);
+				this->DrawQuad(settings.isLight ? OCCLUSION_LIGHT : OCCLUSION, this->occlusion, this->scene);
 				d->SetPixelShaderConstantF(1, across, 1);
 				this->DrawQuad(OCCLUSION_BLUR, this->occlusionBlur, this->occlusion);
 				d->SetPixelShaderConstantF(1, along, 1);
@@ -530,11 +558,6 @@ namespace Components
 
 			d->SetTexture(shaftSampler, hasShafts ? this->shafts.texture : nullptr);
 			d->SetTexture(hazeSampler, hasFog ? this->haze.texture : nullptr);
-			this->DrawQuad(ATMOSPHERE, this->lit, this->scene, hasOcclusion ? this->occlusion.texture : nullptr);
-			d->SetTexture(depthSampler, nullptr);
-			d->SetTexture(shaftSampler, nullptr);
-			d->SetTexture(hazeSampler, nullptr);
-
 			return true;
 		}
 
@@ -542,7 +565,16 @@ namespace Components
 		{
 			this->SetStates();
 
-			const Target* image = this->DrawAtmosphere(settings, view) ? &this->lit : &this->scene;
+			const Target* image = &this->scene;
+			const bool hasAtmosphere = this->PrepareAtmosphere(settings, view);
+			const bool isOnePass = settings.isLight && settings.isAntialiased;
+			IDirect3DTexture9* const occlusionTexture = hasAtmosphere && (settings.occlusion > 0.0f || settings.contact > 0.0f) ? this->occlusion.texture : nullptr;
+
+			if (hasAtmosphere && !isOnePass)
+			{
+				this->DrawQuad(ATMOSPHERE, this->lit, this->scene, occlusionTexture);
+				image = &this->lit;
+			}
 
 			IDirect3DTexture9* bloom = nullptr;
 
@@ -551,7 +583,7 @@ namespace Components
 				bloom = this->DrawBloom(settings, *image);
 			}
 
-			if (settings.isAntialiased)
+			if (settings.isAntialiased && !isOnePass)
 			{
 				this->DrawQuad(AA_EDGES, this->edges, *image);
 				this->DrawQuad(AA_WEIGHTS, this->weights, this->edges);
@@ -563,7 +595,7 @@ namespace Components
 			const float constants[3][4] =
 			{
 				{ settings.contrast, settings.saturation, settings.splitTone, settings.sharpen },
-				{ settings.grain, settings.vignette, static_cast<float>(frame % 64), bloom ? settings.bloom : 0.0f },
+				{ settings.grain, settings.vignette, static_cast<float>(frame % 64), bloom ? settings.bloom * this->BloomScale(settings) : 0.0f },
 				{ (lutSize - 1.0f) / lutSize, 0.5f / lutSize, this->lutTexture ? settings.lut : 0.0f, 0.0f },
 			};
 
@@ -571,7 +603,16 @@ namespace Components
 			device->SetTexture(2, this->lutTexture);
 			// The scene's alpha is not ours to change
 			device->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
-			this->DrawQuad(COMPOSITE, target, desc.Width, desc.Height, *image, bloom);
+
+			if (isOnePass)
+			{
+				device->SetTexture(glowSampler, bloom);
+				this->DrawQuad(COMPOSITE_LIGHT, target, desc.Width, desc.Height, *image, occlusionTexture);
+			}
+			else
+			{
+				this->DrawQuad(COMPOSITE, target, desc.Width, desc.Height, *image, bloom);
+			}
 		}
 	};
 }

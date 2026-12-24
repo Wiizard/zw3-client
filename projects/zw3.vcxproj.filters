@@ -639,6 +639,9 @@
     <ClInclude Include="..\src\Components\Modules\RendererMaterials.hpp">
       <Filter>Components\Modules</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\SurfaceDetail.hpp">
+      <Filter>Components\Modules</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\Components\Modules\RendererPicmip.hpp">
       <Filter>Components\Modules</Filter>
     </ClInclude>
@@ -660,7 +663,13 @@
     <ClInclude Include="..\src\Components\Modules\RendererShadowSoftness.hpp">
       <Filter>Components\Modules</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\RendererQuality.hpp">
+      <Filter>Components\Modules</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\Components\Modules\RendererUpgrades.hpp">
+      <Filter>Components\Modules</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\RendererTextureFilter.hpp">
       <Filter>Components\Modules</Filter>
     </ClInclude>
     <ClInclude Include="..\src\Components\Modules\ReviveFx.hpp">

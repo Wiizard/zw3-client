@@ -48,6 +48,7 @@ public static class PostFxCompiler
 $passes = @(
 	@('Quad', 'vs_3_0'),
 	@('Occlusion', 'ps_3_0'),
+	@('OcclusionLight', 'ps_3_0'),
 	@('OcclusionBlur', 'ps_3_0'),
 	@('SunMask', 'ps_3_0'),
 	@('SunBlur', 'ps_3_0'),
@@ -58,7 +59,8 @@ $passes = @(
 	@('AaEdges', 'ps_3_0'),
 	@('AaWeights', 'ps_3_0'),
 	@('AaBlend', 'ps_3_0'),
-	@('Composite', 'ps_3_0')
+	@('Composite', 'ps_3_0'),
+	@('CompositeLight', 'ps_3_0')
 )
 
 $bytes = [System.IO.File]::ReadAllBytes($source)

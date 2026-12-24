@@ -88,6 +88,7 @@ namespace Components::ModelMaterial
 			std::uint32_t temps = 0; // A bit for each one in use
 			std::bitset<224> constants;
 			std::uint32_t reflections = none, modelLighting = none, lookupScale = none;
+			std::uint32_t colour = none, lightmap = none;
 			bool hasFlow = false;
 
 			std::uint32_t Operand(const Instruction& i, std::size_t index) const { return tokens[i.at + 1 + index]; }
@@ -124,6 +125,8 @@ namespace Components::ModelMaterial
 					if (name == "reflectionProbeSampler") reflections = place[1];
 					else if (name == "modelLightingSampler") modelLighting = place[1];
 					else if (name == "lightingLookupScale") lookupScale = place[1];
+					else if (name == "colorMapSampler") colour = place[1];
+					else if (name.starts_with("lightmapSampler")) lightmap = place[1];
 					for (std::size_t n = place[1]; place[0] == 2 && n < constants.size() && n < std::size_t(place[1]) + place[2]; ++n) constants.set(n);
 				}
 			}

@@ -9,6 +9,7 @@
 #include "Logger.hpp"
 #include "Renderer.hpp"
 #include "RendererDepthBias.hpp"
+#include "RendererQuality.hpp"
 #include "RendererSceneDepth.hpp"
 #include "RendererScenePass.hpp"
 #include "RendererShadowSampler.hpp"
@@ -271,6 +272,7 @@ namespace Components
 		const PostFxPass::Settings settings
 		{
 			.isAntialiased = r_postFx_antialiasing.Get<bool>(),
+			.isLight = RendererQuality::IsLight(),
 			.bloom = r_postFx_bloomStrength.Get<float>(),
 			.bloomThreshold = r_postFx_bloomThreshold.Get<float>(),
 			.sharpen = r_postFx_sharpen.Get<float>(),

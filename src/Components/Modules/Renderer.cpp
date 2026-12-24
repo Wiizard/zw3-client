@@ -9,6 +9,7 @@
 #include "RendererDepthBias.hpp"
 #include "RendererSceneCopy.hpp"
 #include "RendererUpgrades.hpp"
+#include "RendererQuality.hpp"
 #include "RendererPicmip.hpp"
 #include "RendererReflections.hpp"
 #include "RendererMaterials.hpp"
@@ -16,6 +17,7 @@
 #include "RendererShadowSize.hpp"
 #include "RendererShadowSoftness.hpp"
 #include "RendererSunShadow.hpp"
+#include "RendererTextureFilter.hpp"
 #include "RendererArchitecture.hpp"
 #include "FxSpotlight.hpp"
 #include "Remix/Remix.hpp"
@@ -364,6 +366,8 @@ namespace Components
 		}
 
 		Events::OnDvarInit(RendererUpgrades::Register);
+		Events::OnDvarInit(RendererQuality::Register);
+		OnBackendFrame(RendererQuality::Judge);
 
 		if (!RendererPicmip::Install())
 		{
@@ -380,6 +384,16 @@ namespace Components
 			Logger::Error("renderer: the shadow set-up differs; shadow edges stay as hard as they were\n");
 		}
 
+		if (RendererTextureFilter::Install())
+		{
+			Events::OnDvarInit(RendererTextureFilter::Register);
+			OnBackendFrame(RendererTextureFilter::Watch);
+		}
+		else
+		{
+			Logger::Error("renderer: the texture filter calls differ; floors stay as blurred as r_texFilterAnisoMin says\n");
+		}
+
 		if (!Remix::Remix::IsActive())
 		{
 			OnBackendFrame(RendererShadowSampler::Watch);
@@ -389,10 +403,12 @@ namespace Components
 			{
 				Events::OnDvarInit(RendererMaterials::Register);
 				OnBackendFrame(RendererMaterials::Report);
+				OnBackendFrame(RendererMaterials::PrepareGrain);
+				OnDeviceRecoveryBegin(RendererMaterials::ReleaseGrain);
 			}
 			else
 			{
-				Logger::Error("renderer: the shader calls differ; models keep the engine's materials\n");
+				Logger::Error("renderer: the shader calls differ; models and walls keep the engine's materials\n");
 			}
 
 			if (RendererReflections::Install())

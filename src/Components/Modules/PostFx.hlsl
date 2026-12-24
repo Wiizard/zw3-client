@@ -71,11 +71,13 @@ float2 TexelCenter(float2 uv)
 }
 
 static const int occlusionSamples = 12;
+static const int occlusionSamplesLight = 6;
 // The map's own fog hides it from there on, and it must not shine through
 static const float occlusionFadeStart = 300.0;
 static const float occlusionFadeEnd = 900.0;
 // The dark line where a foot, a crate or a shell lies on something, finer than any shadow map
 static const int contactSamples = 8;
+static const int contactSamplesLight = 4;
 static const float contactRadius = 9.0;
 
 // How much of the open space within a radius around a point its surroundings take away (McGuire's
@@ -103,7 +105,7 @@ float Obscurance(float2 uv, float3 position, float3 normal, float turn, float ra
 }
 
 // Shade in corners and under things, at half the size. x: what is left of the light, y: the depth for the blur
-float4 Occlusion(float2 pixelUv : TEXCOORD0) : COLOR
+float4 Occlude(float2 pixelUv, uniform int wideSamples, uniform int closeSamples)
 {
 	const float2 uv = TexelCenter(pixelUv);
 	const float depth = Depth(uv);
@@ -128,12 +130,12 @@ float4 Occlusion(float2 pixelUv : TEXCOORD0) : COLOR
 		const float turn = frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715)))) * 6.2831853;
 
 		// The depth gets coarser with distance, a flat wall must not shade itself
-		const float wide = Obscurance(uv, position, normal, turn, occlusionControl.x, 0.4 + depth * 0.002, occlusionSamples);
+		const float wide = Obscurance(uv, position, normal, turn, occlusionControl.x, 0.4 + depth * 0.002, wideSamples);
 		light = 1.0 - saturate(wide) * occlusionControl.y;
 
 		[branch] if (occlusionControl.w > 0.0)
 		{
-			const float close = Obscurance(uv, position, normal, turn * 1.7, contactRadius, 0.15 + depth * 0.001, contactSamples);
+			const float close = Obscurance(uv, position, normal, turn * 1.7, contactRadius, 0.15 + depth * 0.001, closeSamples);
 			light *= 1.0 - saturate(close) * occlusionControl.w;
 		}
 
@@ -141,6 +143,16 @@ float4 Occlusion(float2 pixelUv : TEXCOORD0) : COLOR
 	}
 
 	return float4(light, min(depth, 60000.0), 0.0, 1.0);
+}
+
+float4 Occlusion(float2 uv : TEXCOORD0) : COLOR
+{
+	return Occlude(uv, occlusionSamples, contactSamples);
+}
+
+float4 OcclusionLight(float2 uv : TEXCOORD0) : COLOR
+{
+	return Occlude(uv, occlusionSamplesLight, contactSamplesLight);
 }
 
 // Takes the noise out along one direction (bloomControl.xy), without crossing from one surface to another
@@ -220,15 +232,28 @@ float UpsampledOcclusion(float2 uv, float depth)
 	return sum / total;
 }
 
+// One read does where the surface around the pixel is the same
+float UpsampledOcclusionLight(float2 uv, float depth)
+{
+	const float2 near = tex2Dlod(secondMap, float4(uv, 0.0, 0.0)).rg;
+	float occlusion = near.x;
+
+	[branch] if (abs(near.y - depth) > depth * 0.01 + 0.5)
+	{
+		occlusion = UpsampledOcclusion(uv, depth);
+	}
+
+	return occlusion;
+}
+
 // Puts the light the depth tells about into the scene
-float4 Atmosphere(float2 uv : TEXCOORD0) : COLOR
+float3 AddAtmosphere(float2 uv, float3 color, uniform bool isLight)
 {
 	const float depth = Depth(uv);
 	const float isWorld = step(viewControl.z, depth);
-	float3 color = Source(uv);
 
 	// Lamps and fire give light, nothing around them can take it
-	const float occlusion = lerp(1.0, UpsampledOcclusion(uv, depth), step(0.001, occlusionControl.y + occlusionControl.w) * isWorld * step(depth, viewControl.w));
+	const float occlusion = lerp(1.0, isLight ? UpsampledOcclusionLight(uv, depth) : UpsampledOcclusion(uv, depth), step(0.001, occlusionControl.y + occlusionControl.w) * isWorld * step(depth, viewControl.w));
 	const float glow = saturate(max(color.r, max(color.g, color.b)) * 2.0 - 1.0);
 	color *= lerp(occlusion, 1.0, glow);
 
@@ -251,7 +276,12 @@ float4 Atmosphere(float2 uv : TEXCOORD0) : COLOR
 
 	color += tex2Dlod(shaftMap, float4(uv, 0.0, 0.0)).r * sunColor.rgb * sunControl.z * 0.6 * (1.0 - color * 0.5);
 
-	return float4(saturate(color), 1.0);
+	return saturate(color);
+}
+
+float4 Atmosphere(float2 uv : TEXCOORD0) : COLOR
+{
+	return float4(AddAtmosphere(uv, Source(uv), false), 1.0);
 }
 
 // ---- Bloom ----
@@ -480,19 +510,10 @@ float4 AaBlend(float2 uv : TEXCOORD0) : COLOR
 	return float4(blended, 1.0);
 }
 
-// ---- Composite ----
-
 // Sharpens less where the neighbourhood already has contrast or is close to black or white, so
 // edges get no halo and noise in the dark stays quiet
-float3 Sharpen(float2 uv, float3 center)
+float3 SharpenFrom(float3 center, float3 up, float3 down, float3 left, float3 right)
 {
-	const float2 t = sourceTexel.xy;
-
-	const float3 up = Source(uv - float2(0, t.y));
-	const float3 down = Source(uv + float2(0, t.y));
-	const float3 left = Source(uv - float2(t.x, 0));
-	const float3 right = Source(uv + float2(t.x, 0));
-
 	const float3 low = min(center, min(min(up, down), min(left, right)));
 	const float3 high = max(center, max(max(up, down), max(left, right)));
 
@@ -500,6 +521,92 @@ float3 Sharpen(float2 uv, float3 center)
 	const float3 weight = room * -0.2 * gradeControl.w;
 
 	return saturate((center + (up + down + left + right) * weight) / (1.0 + 4.0 * weight));
+}
+
+// ---- Light quality ----
+//
+// For graphics chips without memory of their own, where each pass over the whole picture is dear. One
+// pass smooths the edges, sharpens the rest, adds the atmosphere and finishes the picture. It looks along an edge for its ends as the passes
+// above do, but in growing steps, and shifts the pixel's own read across the edge instead of blending
+// by exact areas (the idea of FXAA).
+
+static const int lightSteps = 6;
+static const float lightReach[lightSteps] = { 1.0, 2.0, 3.0, 5.0, 8.0, 12.0 };
+
+float3 Smooth(float2 uv)
+{
+	const float2 t = sourceTexel.xy;
+	const float3 color = Source(uv);
+
+	const float center = dot(color, luminance);
+	const float3 upColor = Source(uv - float2(0, t.y));
+	const float3 downColor = Source(uv + float2(0, t.y));
+	const float3 leftColor = Source(uv - float2(t.x, 0));
+	const float3 rightColor = Source(uv + float2(t.x, 0));
+	const float up = dot(upColor, luminance);
+	const float down = dot(downColor, luminance);
+	const float left = dot(leftColor, luminance);
+	const float right = dot(rightColor, luminance);
+	const float range = max(center, max(max(up, down), max(left, right))) - min(center, min(min(up, down), min(left, right)));
+	float3 result = color;
+
+	[branch] if (range > edgeThreshold)
+	{
+		const float upLeft = Luma(uv - t);
+		const float downRight = Luma(uv + t);
+		const float upRight = Luma(uv + float2(t.x, -t.y));
+		const float downLeft = Luma(uv + float2(-t.x, t.y));
+
+		const float acrossRows = abs(up + down - 2.0 * center) * 2.0 + abs(upLeft + downLeft - 2.0 * left) + abs(upRight + downRight - 2.0 * right);
+		const float acrossColumns = abs(left + right - 2.0 * center) * 2.0 + abs(upLeft + upRight - 2.0 * up) + abs(downLeft + downRight - 2.0 * down);
+		const bool isHorizontal = acrossRows >= acrossColumns;
+
+		const float before = isHorizontal ? up : left;
+		const float after = isHorizontal ? down : right;
+		const float2 along = isHorizontal ? float2(t.x, 0) : float2(0, t.y);
+		const bool isBefore = abs(before - center) >= abs(after - center);
+		const float2 across = (isHorizontal ? float2(0, t.y) : float2(t.x, 0)) * (isBefore ? -1.0 : 1.0);
+
+		// Between the two rows, where a bilinear read holds half of each
+		const float middle = (center + (isBefore ? before : after)) * 0.5;
+		const float gradient = abs((isBefore ? before : after) - center) * 0.25;
+		const float2 start = uv + across * 0.5;
+		float2 ends = 0.0;
+		float2 reach = lightReach[lightSteps - 1];
+		float2 isOpen = 1.0;
+
+		[loop] for (int i = 0; i < lightSteps && isOpen.x + isOpen.y > 0.0; ++i)
+		{
+			const float2 there = float2(Luma(start - along * lightReach[i]), Luma(start + along * lightReach[i])) - middle;
+			ends = lerp(ends, there, isOpen);
+			reach = lerp(reach, lightReach[i], isOpen);
+			isOpen *= step(abs(there), gradient);
+		}
+
+		// Only the end where the line turns to the other side of this pixel moves it
+		const bool isFirst = reach.x < reach.y;
+		const float end = isFirst ? ends.x : ends.y;
+		const float isTurning = step((center - middle) * end, 0.0) * (1.0 - (isFirst ? isOpen.x : isOpen.y));
+		float offset = isTurning * (0.5 - min(reach.x, reach.y) / (reach.x + reach.y));
+
+		// A single pixel that stands out has no line to follow
+		const float around = (2.0 * (up + down + left + right) + upLeft + upRight + downLeft + downRight) / 12.0;
+		const float lonely = smoothstep(0.0, 1.0, saturate(abs(around - center) / range));
+		offset = max(offset, lonely * lonely * 0.4);
+
+		result = Source(uv + across * offset);
+	}
+
+	return SharpenFrom(result, upColor, downColor, leftColor, rightColor);
+}
+
+// ---- Composite ----
+
+float3 Sharpen(float2 uv, float3 center)
+{
+	const float2 t = sourceTexel.xy;
+
+	return SharpenFrom(center, Source(uv - float2(0, t.y)), Source(uv + float2(0, t.y)), Source(uv - float2(t.x, 0)), Source(uv + float2(t.x, 0)));
 }
 
 // Contrast that only goes up: the shadows stay where they are, so nothing gets lost in the dark, and
@@ -540,20 +647,11 @@ float Hash(float2 pixel, float seed)
 	return frac((q.x + q.y) * q.z);
 }
 
-// sourceMap is the antialiased scene, secondMap the bloom
-float4 Composite(float2 uv : TEXCOORD0) : COLOR
+float3 Finish(float2 uv, float3 color, float3 glow)
 {
-	float3 color = Source(uv);
-
-	[branch] if (gradeControl.w > 0.0)
-	{
-		color = Sharpen(uv, color);
-	}
-
 	// Screen instead of add: the scene has no range above white to add into
 	// A lamp fills little of the picture and keeps its glow, a sky fills much of it and would lie over
 	// everything in front of it like a veil
-	const float3 glow = tex2Dlod(secondMap, float4(uv, 0.0, 0.0)).rgb;
 	const float3 bloom = saturate(glow / (1.0 + 1.5 * glow) * filmControl.w);
 	color = 1.0 - (1.0 - color) * (1.0 - bloom);
 
@@ -575,5 +673,27 @@ float4 Composite(float2 uv : TEXCOORD0) : COLOR
 	// Less than one step of 8 bit, hides the bands the curve and the vignette would show
 	color += (Noise(pixel, filmControl.z) - 0.5) / 255.0;
 
-	return float4(saturate(color), 1.0);
+	return saturate(color);
+}
+
+// sourceMap is the antialiased scene, secondMap the bloom
+float4 Composite(float2 uv : TEXCOORD0) : COLOR
+{
+	float3 color = Source(uv);
+
+	[branch] if (gradeControl.w > 0.0)
+	{
+		color = Sharpen(uv, color);
+	}
+
+	return float4(Finish(uv, color, tex2Dlod(secondMap, float4(uv, 0.0, 0.0)).rgb), 1.0);
+}
+
+sampler2D glowMap : register(s6);
+
+// sourceMap is the scene as the engine drew it, secondMap the occlusion
+float4 CompositeLight(float2 uv : TEXCOORD0) : COLOR
+{
+	const float3 color = AddAtmosphere(uv, Smooth(uv), true);
+	return float4(Finish(uv, color, tex2Dlod(glowMap, float4(uv, 0.0, 0.0)).rgb), 1.0);
 }

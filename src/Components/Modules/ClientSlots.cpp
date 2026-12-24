@@ -6,6 +6,7 @@
 #include "Bots.hpp"
 #include "Logger.hpp"
 #include "ServerCommands.hpp"
+#include "SnapshotEntityCount.hpp"
 
 constexpr std::size_t maskHighWords = Components::ClientSlots::CLIENT_MASK_WORDS - 1;
 
@@ -954,6 +955,9 @@ namespace Components
 		{ 0x1400CE9E1, { 0x44, 0x8D, 0x59, 0x12 }, { 0x44, 0x8D, 0x59, static_cast<std::uint8_t>(ClientSlots::CLIENT_LIMIT) }, 4 },
 		{ 0x1400CEA80, { 0x41, 0x83, 0xFB, 0x12 }, { 0x41, 0x83, 0xFB, static_cast<std::uint8_t>(ClientSlots::CLIENT_LIMIT) }, 4 },
 		{ 0x1400CDB77, { 0x41, 0x83, 0xFF, 0x12 }, { 0x41, 0x83, 0xFF, static_cast<std::uint8_t>(ClientSlots::CLIENT_LIMIT) }, 4 },
+
+		{ SnapshotEntityCount::address, SnapshotEntityCount::Part<0, 7>(SnapshotEntityCount::stock), SnapshotEntityCount::Part<0, 7>(SnapshotEntityCount::patched), 7 },
+		{ SnapshotEntityCount::address + 7, SnapshotEntityCount::Part<7, 5>(SnapshotEntityCount::stock), SnapshotEntityCount::Part<7, 5>(SnapshotEntityCount::patched), 5 },
 	};
 
 	constexpr std::uint32_t nonPvsShift = 2;

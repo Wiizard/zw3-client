@@ -1,0 +1,579 @@
+// The post processing chain of PostFx: ambient occlusion, light shafts and ground fog from the
+// engine's depth texture, then antialiasing, bloom and one composite pass that sharpens, grades and
+// adds grain. It runs on the lit 3D view, before the HUD.
+//
+// PostFxShaders.hpp holds the compiled passes. Rebuild it after a change with
+//   powershell -ExecutionPolicy Bypass -File scripts/build-postfx-shaders.ps1
+// which uses the d3dcompiler_47.dll that ships with Windows.
+
+sampler2D sourceMap : register(s0);
+sampler2D secondMap : register(s1);
+sampler3D lutMap : register(s2);
+// The engine's $floatz: the distance along the view direction, in game units
+sampler2D depthMap : register(s3);
+
+// xy one texel of sourceMap, zw its size
+float4 sourceTexel : register(c0);
+// Bloom: x threshold, y knee, z how far a pass spreads
+float4 bloomControl : register(c1);
+// Composite: x contrast, y saturation, z split tone, w sharpness
+float4 gradeControl : register(c2);
+// Composite: x grain, y vignette, z grain seed, w bloom intensity
+float4 filmControl : register(c3);
+// Composite: x scale and y offset into the LUT, z its strength
+float4 lutControl : register(c4);
+
+// xy tangent of half the field of view, z nearer than this is the player's own gun, w farther is sky
+float4 viewControl : register(c5);
+// x radius in game units, y strength, z pixels a unit covers at distance 1, w strength of the contact shadows
+float4 occlusionControl : register(c6);
+// xyz how far one unit along the view's right, up and forward goes up in the world, w height of the eye above the fog
+float4 upControl : register(c7);
+// x density, y height in which it thins out, z distance it starts at, w its most
+float4 fogControl : register(c8);
+// xy where the sun is on the screen, z strength, w width of the screen over its height
+float4 sunControl : register(c9);
+float4 sunColor : register(c10);
+
+static const float3 luminance = float3(0.2126, 0.7152, 0.0722);
+
+void Quad(float4 position : POSITION, float2 uv : TEXCOORD0, out float4 outPosition : POSITION, out float2 outUv : TEXCOORD0)
+{
+	outPosition = float4(position.xyz, 1.0);
+	outUv = uv;
+}
+
+float3 Source(float2 uv)
+{
+	return tex2Dlod(sourceMap, float4(uv, 0.0, 0.0)).rgb;
+}
+
+// ---- Depth ----
+
+float Depth(float2 uv)
+{
+	const float depth = tex2Dlod(depthMap, float4(uv, 0.0, 0.0)).r;
+
+	// Where nothing was drawn is the sky
+	return depth > 0.001 ? depth : 1000000.0;
+}
+
+float3 ViewPosition(float2 uv, float depth)
+{
+	return float3((uv.x * 2.0 - 1.0) * viewControl.x, (1.0 - uv.y * 2.0) * viewControl.y, 1.0) * depth;
+}
+
+// The middle of the texel a place falls into. A pixel of a pass half the size lies right between four
+// texels, and which of them a card reads there is up to its rounding: a floor then shades itself in stripes
+float2 TexelCenter(float2 uv)
+{
+	return (floor(uv * sourceTexel.zw + 0.25) + 0.5) * sourceTexel.xy;
+}
+
+static const int occlusionSamples = 12;
+// The map's own fog hides it from there on, and it must not shine through
+static const float occlusionFadeStart = 300.0;
+static const float occlusionFadeEnd = 900.0;
+// The dark line where a foot, a crate or a shell lies on something, finer than any shadow map
+static const int contactSamples = 8;
+static const float contactRadius = 9.0;
+
+// How much of the open space within a radius around a point its surroundings take away (McGuire's
+// scalable ambient obscurance)
+float Obscurance(float2 uv, float3 position, float3 normal, float turn, float radius, float bias, uniform int samples)
+{
+	const float radiusSquared = radius * radius;
+	const float size = min(occlusionControl.z * radius / position.z, 160.0);
+	float sum = 0.0;
+
+	[loop] for (int i = 0; i < samples; ++i)
+	{
+		const float reach = (i + 0.5) / samples;
+		float2 direction;
+		sincos(turn + i * 2.3999632, direction.y, direction.x);
+
+		const float2 at = TexelCenter(uv + direction * reach * size * sourceTexel.xy);
+		const float3 toSample = ViewPosition(at, Depth(at)) - position;
+		const float squared = dot(toSample, toSample);
+		const float falloff = max(radiusSquared - squared, 0.0) / radiusSquared;
+		sum += falloff * falloff * falloff * max(dot(toSample, normal) - bias, 0.0) / (squared + 0.01) * radius;
+	}
+
+	return sum * 2.5 / samples;
+}
+
+// Shade in corners and under things, at half the size. x: what is left of the light, y: the depth for the blur
+float4 Occlusion(float2 pixelUv : TEXCOORD0) : COLOR
+{
+	const float2 uv = TexelCenter(pixelUv);
+	const float depth = Depth(uv);
+	float light = 1.0;
+
+	[branch] if (depth > viewControl.z && depth < occlusionFadeEnd)
+	{
+		const float2 t = sourceTexel.xy;
+		const float3 position = ViewPosition(uv, depth);
+
+		// The surface from its neighbours, on each axis the one that lies on the same surface
+		const float3 right = ViewPosition(uv + float2(t.x, 0), Depth(uv + float2(t.x, 0))) - position;
+		const float3 left = position - ViewPosition(uv - float2(t.x, 0), Depth(uv - float2(t.x, 0)));
+		const float3 down = ViewPosition(uv + float2(0, t.y), Depth(uv + float2(0, t.y))) - position;
+		const float3 up = position - ViewPosition(uv - float2(0, t.y), Depth(uv - float2(0, t.y)));
+		const float3 alongX = abs(right.z) < abs(left.z) ? right : left;
+		const float3 alongY = abs(down.z) < abs(up.z) ? down : up;
+		float3 normal = normalize(cross(alongX, alongY));
+		normal *= dot(normal, position) > 0.0 ? -1.0 : 1.0;
+
+		const float2 pixel = floor(uv * sourceTexel.zw * 0.5);
+		const float turn = frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715)))) * 6.2831853;
+
+		// The depth gets coarser with distance, a flat wall must not shade itself
+		const float wide = Obscurance(uv, position, normal, turn, occlusionControl.x, 0.4 + depth * 0.002, occlusionSamples);
+		light = 1.0 - saturate(wide) * occlusionControl.y;
+
+		[branch] if (occlusionControl.w > 0.0)
+		{
+			const float close = Obscurance(uv, position, normal, turn * 1.7, contactRadius, 0.15 + depth * 0.001, contactSamples);
+			light *= 1.0 - saturate(close) * occlusionControl.w;
+		}
+
+		light = lerp(light, 1.0, smoothstep(occlusionFadeStart, occlusionFadeEnd, depth));
+	}
+
+	return float4(light, min(depth, 60000.0), 0.0, 1.0);
+}
+
+// Takes the noise out along one direction (bloomControl.xy), without crossing from one surface to another
+float4 OcclusionBlur(float2 uv : TEXCOORD0) : COLOR
+{
+	const float2 center = tex2Dlod(sourceMap, float4(uv, 0.0, 0.0)).rg;
+	float sum = center.x;
+	float total = 1.0;
+
+	for (int i = -3; i <= 3; ++i)
+	{
+		if (i != 0)
+		{
+			const float2 other = tex2Dlod(sourceMap, float4(uv + bloomControl.xy * i, 0.0, 0.0)).rg;
+			const float weight = (1.0 - abs(i) * 0.2) * saturate(1.0 - abs(other.y - center.y) / (center.y * 0.02 + 1.0));
+			sum += other.x * weight;
+			total += weight;
+		}
+	}
+
+	return float4(sum / total, center.y, 0.0, 1.0);
+}
+
+// The bright sky around the sun, which the light shafts are drawn out of
+float4 SunMask(float2 uv : TEXCOORD0) : COLOR
+{
+	const float2 t = sourceTexel.xy;
+	const float isSky = (step(viewControl.w, Depth(uv + t * float2(-1, -1))) + step(viewControl.w, Depth(uv + t * float2(1, -1)))
+		+ step(viewControl.w, Depth(uv + t * float2(-1, 1))) + step(viewControl.w, Depth(uv + t * float2(1, 1)))) * 0.25;
+
+	const float2 toSun = (uv - sunControl.xy) * float2(sunControl.w, 1.0);
+	const float near = saturate(1.0 - length(toSun) * 2.2);
+	const float brightness = smoothstep(0.35, 0.9, dot(Source(uv), luminance));
+
+	return float4((isSky * near * near * brightness).xxx, 1.0);
+}
+
+// One of the passes that smear the mask away from the sun, bloomControl.x is how far
+float4 SunBlur(float2 uv : TEXCOORD0) : COLOR
+{
+	const float2 toSun = (sunControl.xy - uv) * bloomControl.x / 8.0;
+	float sum = 0.0;
+
+	for (int i = 0; i < 8; ++i)
+	{
+		sum += Source(uv + toSun * i).r;
+	}
+
+	return float4((sum / 8.0).xxx, 1.0);
+}
+
+sampler2D shaftMap : register(s4);
+sampler2D hazeMap : register(s5);
+
+// The occlusion is half the size: the four texels around the pixel, those of its own surface only
+float UpsampledOcclusion(float2 uv, float depth)
+{
+	const float2 size = sourceTexel.zw * 0.5;
+	const float2 at = uv * size - 0.5;
+	const float2 base = floor(at);
+	const float2 part = at - base;
+	float sum = 0.0;
+	float total = 0.0001;
+
+	for (int y = 0; y < 2; ++y)
+	{
+		for (int x = 0; x < 2; ++x)
+		{
+			const float2 other = tex2Dlod(secondMap, float4((base + float2(x, y) + 0.5) / size, 0.0, 0.0)).rg;
+			const float2 near = lerp(1.0 - part, part, float2(x, y));
+			const float weight = near.x * near.y * saturate(1.0 - abs(other.y - depth) / (depth * 0.03 + 2.0)) + 0.0001;
+			sum += other.x * weight;
+			total += weight;
+		}
+	}
+
+	return sum / total;
+}
+
+// Puts the light the depth tells about into the scene
+float4 Atmosphere(float2 uv : TEXCOORD0) : COLOR
+{
+	const float depth = Depth(uv);
+	const float isWorld = step(viewControl.z, depth);
+	float3 color = Source(uv);
+
+	// Lamps and fire give light, nothing around them can take it
+	const float occlusion = lerp(1.0, UpsampledOcclusion(uv, depth), step(0.001, occlusionControl.y + occlusionControl.w) * isWorld * step(depth, viewControl.w));
+	const float glow = saturate(max(color.r, max(color.g, color.b)) * 2.0 - 1.0);
+	color *= lerp(occlusion, 1.0, glow);
+
+	// Fog that lies on the ground, the exact amount between the eye and the pixel
+	[branch] if (fogControl.x > 0.0)
+	{
+		const float reach = min(depth, 12000.0);
+		const float3 ray = ViewPosition(uv, reach);
+		const float climb = dot(ray, upControl.xyz) / fogControl.y;
+		const float slope = abs(climb) < 0.001 ? 1.0 : (1.0 - exp(-clamp(climb, -20.0, 20.0))) / climb;
+		const float amount = max(length(ray) - fogControl.z, 0.0) * fogControl.x * exp(-upControl.w / fogControl.y) * slope;
+		const float fog = fogControl.w * (1.0 - exp(-amount)) * isWorld;
+
+		// Its colour comes from the light around, a little brighter than what it covers,
+		// so it neither glows in the dark nor greys out a sunny map
+		const float3 haze = tex2Dlod(hazeMap, float4(uv, 0.0, 0.0)).rgb;
+		const float hazeLuma = dot(haze, luminance);
+		color = lerp(color, min(lerp(haze, hazeLuma, 0.35) * 1.5 + 0.03, 0.75), fog);
+	}
+
+	color += tex2Dlod(shaftMap, float4(uv, 0.0, 0.0)).r * sunColor.rgb * sunControl.z * 0.6 * (1.0 - color * 0.5);
+
+	return float4(saturate(color), 1.0);
+}
+
+// ---- Bloom ----
+
+// 13 taps in five overlapping boxes. A box that holds one very bright pixel counts for less, so a
+// spark or a specular glint does not make the whole glow flicker.
+float3 Downsample(float2 uv, uniform bool isFirst)
+{
+	const float2 t = sourceTexel.xy;
+
+	const float3 a = Source(uv + t * float2(-2, -2));
+	const float3 b = Source(uv + t * float2(0, -2));
+	const float3 c = Source(uv + t * float2(2, -2));
+	const float3 d = Source(uv + t * float2(-2, 0));
+	const float3 e = Source(uv);
+	const float3 f = Source(uv + t * float2(2, 0));
+	const float3 g = Source(uv + t * float2(-2, 2));
+	const float3 h = Source(uv + t * float2(0, 2));
+	const float3 i = Source(uv + t * float2(2, 2));
+	const float3 j = Source(uv + t * float2(-1, -1));
+	const float3 k = Source(uv + t * float2(1, -1));
+	const float3 l = Source(uv + t * float2(-1, 1));
+	const float3 m = Source(uv + t * float2(1, 1));
+
+	const float3 center = (j + k + l + m) * 0.25;
+	const float3 topLeft = (a + b + d + e) * 0.25;
+	const float3 topRight = (b + c + e + f) * 0.25;
+	const float3 bottomLeft = (d + e + g + h) * 0.25;
+	const float3 bottomRight = (e + f + h + i) * 0.25;
+
+	float w0 = 0.5;
+	float4 w = 0.125;
+
+	if (isFirst)
+	{
+		w0 /= 1.0 + dot(center, luminance);
+		w.x /= 1.0 + dot(topLeft, luminance);
+		w.y /= 1.0 + dot(topRight, luminance);
+		w.z /= 1.0 + dot(bottomLeft, luminance);
+		w.w /= 1.0 + dot(bottomRight, luminance);
+	}
+
+	return (center * w0 + topLeft * w.x + topRight * w.y + bottomLeft * w.z + bottomRight * w.w) / (w0 + dot(w, 1.0));
+}
+
+float4 BloomPrefilter(float2 uv : TEXCOORD0) : COLOR
+{
+	const float3 color = Downsample(uv, true);
+	const float brightness = max(color.r, max(color.g, color.b));
+
+	// a soft knee below the threshold, so nothing pops as it gets brighter
+	float soft = clamp(brightness - bloomControl.x + bloomControl.y, 0.0, 2.0 * bloomControl.y);
+	soft = soft * soft / (4.0 * bloomControl.y + 0.0001);
+
+	// Pure white keeps all of its light whatever the threshold is
+	const float range = max(1.0 - bloomControl.x, 0.05);
+	return float4(color * max(soft, brightness - bloomControl.x) / (max(brightness, 0.0001) * range), 1.0);
+}
+
+float4 BloomDown(float2 uv : TEXCOORD0) : COLOR
+{
+	return float4(Downsample(uv, false), 1.0);
+}
+
+// Spreads the next smaller level with a 3x3 tent and adds it to this one (secondMap)
+float4 BloomUp(float2 uv : TEXCOORD0) : COLOR
+{
+	const float2 t = sourceTexel.xy;
+
+	float3 sum = Source(uv) * 4.0;
+	sum += (Source(uv + float2(-t.x, 0)) + Source(uv + float2(t.x, 0)) + Source(uv + float2(0, -t.y)) + Source(uv + float2(0, t.y))) * 2.0;
+	sum += Source(uv - t) + Source(uv + t) + Source(uv + float2(t.x, -t.y)) + Source(uv + float2(-t.x, t.y));
+
+	return float4(tex2D(secondMap, uv).rgb + sum / 16.0 * bloomControl.z, 1.0);
+}
+
+// ---- Antialiasing ----
+//
+// Morphological, after the idea of SMAA: find the edges, follow each one to its ends, and blend the
+// pixels along it by the area the straightened edge covers. The area is worked out here instead of
+// read from SMAA's precomputed texture; diagonal and corner patterns are not handled.
+
+static const float edgeThreshold = 0.06;
+static const int maxSearch = 16;
+
+float Luma(float2 uv)
+{
+	return dot(Source(uv), luminance);
+}
+
+// r: an edge on the left of the pixel, g: one on its top
+float4 AaEdges(float2 uv : TEXCOORD0) : COLOR
+{
+	const float2 t = sourceTexel.xy;
+
+	const float center = Luma(uv);
+	const float left = Luma(uv - float2(t.x, 0));
+	const float top = Luma(uv - float2(0, t.y));
+
+	const float2 delta = abs(center - float2(left, top));
+	float2 edges = step(edgeThreshold, delta);
+
+	// An edge next to a much stronger one is part of its gradient, not an edge of its own
+	const float right = Luma(uv + float2(t.x, 0));
+	const float bottom = Luma(uv + float2(0, t.y));
+	const float leftLeft = Luma(uv - float2(2.0 * t.x, 0));
+	const float topTop = Luma(uv - float2(0, 2.0 * t.y));
+
+	const float2 near = max(abs(center - float2(right, bottom)), abs(float2(left, top) - float2(leftLeft, topTop)));
+	const float strongest = max(max(delta.x, delta.y), max(near.x, near.y));
+	edges *= step(strongest, 2.0 * delta);
+
+	return float4(edges, 0.0, 1.0);
+}
+
+// Reads the edges a quarter of a pixel toward the row across the edge, so one bilinear fetch holds
+// both rows: 0.75 for this row plus 0.25 for the other. x: edges crossing the line, y: the line.
+float2 EdgePair(float2 uv, float2 across, uniform bool isTop)
+{
+	const float2 edges = tex2Dlod(sourceMap, float4(uv - across * 0.25, 0.0, 0.0)).rg;
+	return isTop ? edges.rg : edges.gr;
+}
+
+// Splits such a value: x is set for this row, y for the other
+float2 SplitCrossing(float value)
+{
+	const float own = step(0.5, value);
+	return float2(own, step(0.125, value - own * 0.75));
+}
+
+// The signed side the line leaves to at one end: +1 into this row, -1 into the other, 0 for neither
+float Side(float2 crossing)
+{
+	return crossing.x - crossing.y;
+}
+
+// Integral of the straightened edge's height, half a pixel at its end and zero in its middle
+float HeightIntegral(float from, float to, float size)
+{
+	const float a = min(from, size * 0.5);
+	const float b = min(to, size * 0.5);
+	return 0.5 * ((b - b * b / size) - (a - a * a / size));
+}
+
+// x: how much this pixel takes from the one across the edge, y: how much that one takes from this
+float2 EdgeWeights(float2 uv, float2 along, float2 across, uniform bool isTop)
+{
+	float before = 0.0;
+	float after = 0.0;
+	float2 startCrossing = 0.0;
+	float2 endCrossing = 0.0;
+
+	[loop] for (int i = 0; i < maxSearch; ++i)
+	{
+		startCrossing = SplitCrossing(EdgePair(uv - along * before, across, isTop).x);
+
+		if (startCrossing.x + startCrossing.y > 0.0 || EdgePair(uv - along * (before + 1.0), across, isTop).y < 0.5)
+		{
+			break;
+		}
+
+		before += 1.0;
+	}
+
+	[loop] for (int j = 0; j < maxSearch; ++j)
+	{
+		const float2 next = EdgePair(uv + along * (after + 1.0), across, isTop);
+		endCrossing = SplitCrossing(next.x);
+
+		if (endCrossing.x + endCrossing.y > 0.0 || next.y < 0.5)
+		{
+			break;
+		}
+
+		after += 1.0;
+	}
+
+	const float size = before + after + 1.0;
+	const float first = Side(startCrossing) * HeightIntegral(before, before + 1.0, size);
+	const float second = Side(endCrossing) * HeightIntegral(after, after + 1.0, size);
+
+	return float2(max(first, 0.0) + max(second, 0.0), max(-first, 0.0) + max(-second, 0.0));
+}
+
+// rg: weights of the top edge, ba: of the left edge
+float4 AaWeights(float2 uv : TEXCOORD0) : COLOR
+{
+	const float2 edges = tex2Dlod(sourceMap, float4(uv, 0.0, 0.0)).rg;
+	const float2 x = float2(sourceTexel.x, 0.0);
+	const float2 y = float2(0.0, sourceTexel.y);
+	float4 weights = 0.0;
+
+	[branch] if (edges.g > 0.5)
+	{
+		weights.rg = EdgeWeights(uv, x, y, true);
+	}
+
+	[branch] if (edges.r > 0.5)
+	{
+		weights.ba = EdgeWeights(uv, y, x, false);
+	}
+
+	return weights;
+}
+
+// sourceMap is the scene, secondMap the weights
+float4 AaBlend(float2 uv : TEXCOORD0) : COLOR
+{
+	const float2 x = float2(sourceTexel.x, 0.0);
+	const float2 y = float2(0.0, sourceTexel.y);
+
+	const float4 own = tex2D(secondMap, uv);
+	const float top = own.r;
+	const float left = own.b;
+	const float bottom = tex2D(secondMap, uv + y).g;
+	const float right = tex2D(secondMap, uv + x).a;
+
+	// Only the stronger direction, blending both would blur corners
+	const bool isHorizontal = max(left, right) > max(top, bottom);
+	const float2 offset = isHorizontal ? x : y;
+	const float2 weights = isHorizontal ? float2(left, right) : float2(top, bottom);
+
+	const float3 center = Source(uv);
+	const float3 blended = center * (1.0 - weights.x - weights.y) + Source(uv - offset) * weights.x + Source(uv + offset) * weights.y;
+
+	return float4(blended, 1.0);
+}
+
+// ---- Composite ----
+
+// Sharpens less where the neighbourhood already has contrast or is close to black or white, so
+// edges get no halo and noise in the dark stays quiet
+float3 Sharpen(float2 uv, float3 center)
+{
+	const float2 t = sourceTexel.xy;
+
+	const float3 up = Source(uv - float2(0, t.y));
+	const float3 down = Source(uv + float2(0, t.y));
+	const float3 left = Source(uv - float2(t.x, 0));
+	const float3 right = Source(uv + float2(t.x, 0));
+
+	const float3 low = min(center, min(min(up, down), min(left, right)));
+	const float3 high = max(center, max(max(up, down), max(left, right)));
+
+	const float3 room = sqrt(saturate(min(low, 1.0 - high) / max(high, 0.0001)));
+	const float3 weight = room * -0.2 * gradeControl.w;
+
+	return saturate((center + (up + down + left + right) * weight) / (1.0 + 4.0 * weight));
+}
+
+// Contrast that only goes up: the shadows stay where they are, so nothing gets lost in the dark, and
+// the middle moves away from them. The highlights stay as well, or a bright sky burns out
+float3 LiftingContrast(float3 color, float amount)
+{
+	return saturate(color + amount * 2.0 * color * color * (1.0 - color) * (1.0 - color));
+}
+
+float3 Grade(float3 color)
+{
+	color = LiftingContrast(color, gradeControl.x);
+
+	// Saturation reaches muted colours first, so blood and lamps do not clip
+	const float luma = dot(color, luminance);
+	const float chroma = max(color.r, max(color.g, color.b)) - min(color.r, min(color.g, color.b));
+	const float amount = gradeControl.y > 0.0 ? gradeControl.y * (1.0 - chroma) : gradeControl.y;
+	color = lerp(luma, color, 1.0 + amount);
+
+	// Cool shadows against warm highlights, neither changes the brightness much
+	const float3 cool = float3(-0.035, 0.005, 0.045);
+	const float3 warm = float3(0.040, 0.008, -0.040);
+	const float shade = saturate(luma);
+	color += (cool * (1.0 - shade) * shade * 2.0 + warm * shade * shade) * gradeControl.z;
+
+	return saturate(color);
+}
+
+float Noise(float2 pixel, float seed)
+{
+	return frac(52.9829189 * frac(dot(pixel + seed * float2(47.0, 17.0), float2(0.06711056, 0.00583715))));
+}
+
+float Hash(float2 pixel, float seed)
+{
+	const float3 p = frac(float3(pixel.xyx) * 0.1031 + seed * 0.137);
+	const float3 q = p + dot(p, p.yzx + 33.33);
+	return frac((q.x + q.y) * q.z);
+}
+
+// sourceMap is the antialiased scene, secondMap the bloom
+float4 Composite(float2 uv : TEXCOORD0) : COLOR
+{
+	float3 color = Source(uv);
+
+	[branch] if (gradeControl.w > 0.0)
+	{
+		color = Sharpen(uv, color);
+	}
+
+	// Screen instead of add: the scene has no range above white to add into
+	// A lamp fills little of the picture and keeps its glow, a sky fills much of it and would lie over
+	// everything in front of it like a veil
+	const float3 glow = tex2Dlod(secondMap, float4(uv, 0.0, 0.0)).rgb;
+	const float3 bloom = saturate(glow / (1.0 + 1.5 * glow) * filmControl.w);
+	color = 1.0 - (1.0 - color) * (1.0 - bloom);
+
+	color = Grade(color);
+
+	[branch] if (lutControl.z > 0.0)
+	{
+		color = lerp(color, tex3Dlod(lutMap, float4(color * lutControl.x + lutControl.y, 0.0)).rgb, lutControl.z);
+	}
+
+	const float2 fromCenter = uv - 0.5;
+	color *= 1.0 - filmControl.y * smoothstep(0.15, 0.6, dot(fromCenter, fromCenter));
+
+	// Grain sits in the mid tones, black and white stay clean
+	const float2 pixel = floor(uv * sourceTexel.zw);
+	const float luma = dot(color, luminance);
+	color += (Hash(pixel, filmControl.z) - 0.5) * filmControl.x * sqrt(saturate(luma)) * (1.0 - 0.5 * luma);
+
+	// Less than one step of 8 bit, hides the bands the curve and the vignette would show
+	color += (Noise(pixel, filmControl.z) - 0.5) / 255.0;
+
+	return float4(saturate(color), 1.0);
+}

@@ -22,7 +22,6 @@ namespace Components
 
 		static void RegisterDvars();
 		static void TrackMask();
-		static void DrawBefore2D();
-		static void RB_DrawView2D_Hk(void* viewInfo);
+		static void DrawBefore2D(const std::uint8_t* viewInfo);
 	};
 }

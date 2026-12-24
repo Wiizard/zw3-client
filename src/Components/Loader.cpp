@@ -69,6 +69,7 @@
 #include "Modules/PlayerMovement.hpp"
 #include "Modules/PlayerName.hpp"
 #include "Modules/Playlist.hpp"
+#include "Modules/PostFx.hpp"
 #include "Modules/QuickPatch.hpp"
 #include "Modules/RawFiles.hpp"
 #include "Modules/RawMouse.hpp"
@@ -220,6 +221,7 @@ namespace Components
 		Register(new Window());
 		Register(new RawMouse());
 		Register(new Renderer());
+		Register(new PostFx());
 		Register(new ReviveFx());
 		Register(new Menu::Backdrop());
 		Register(new Menu::Actors());

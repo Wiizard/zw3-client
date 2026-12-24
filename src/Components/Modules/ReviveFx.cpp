@@ -6,6 +6,7 @@
 #include "Events.hpp"
 #include "Logger.hpp"
 #include "Renderer.hpp"
+#include "RendererScenePass.hpp"
 #include "Scheduler.hpp"
 #include "Remix/Remix.hpp"
 
@@ -17,20 +18,6 @@ namespace Components
 	Dvar::Var ReviveFx::r_reviveFX_edgeMaskAdjust;
 	Dvar::Var ReviveFx::r_reviveFX_edgeAmount;
 	Dvar::Var ReviveFx::r_reviveFX_blendTime;
-
-	// RB_Draw3D draws each lit view, then runs the view's own 2D commands (its HUD) through
-	// this call
-	constexpr std::uintptr_t RB_Draw3D_RB_DrawView2DCall = 0x14005010B;
-	constexpr std::uintptr_t RB_DrawView2D = 0x140073350;
-
-	// RB_Draw3D reads the frame's back end data through this pointer and draws the views only
-	// when the draw type asks for 3D
-	constexpr std::uintptr_t backEndDataPointer = 0x148F0F7D8;
-	constexpr std::size_t backEndData_viewInfoCount = 0x41A34;
-	constexpr std::size_t backEndData_drawType = 0x41A60;
-	constexpr std::uint8_t drawType3D = 2;
-	static const std::uint8_t backEndDataLoad[] = { 0x48, 0x8B, 0x1D, 0x5B, 0xF7, 0xEB, 0x08 };
-	constexpr std::uintptr_t RB_Draw3D_BackEndDataLoad = 0x140050076;
 
 	// The 2D material the map's converter makes of BO2's revivefx; it carries the edge mask
 	// gfx_fullscreen_revive_im
@@ -67,7 +54,6 @@ namespace Components
 	static std::atomic<Game::GfxImage*> maskImage = nullptr;
 	static float weight = 0.0f;
 	static std::chrono::steady_clock::time_point lastFrame{};
-	static Utils::Hook view2DHook;
 
 	template <typename T>
 	static void SafeRelease(T*& object)
@@ -305,13 +291,7 @@ namespace Components
 		target->Release();
 	}
 
-	void ReviveFx::RB_DrawView2D_Hk(void* viewInfo)
-	{
-		DrawBefore2D();
-		reinterpret_cast<void(*)(void*)>(Utils::Hook::Rebase(RB_DrawView2D))(viewInfo);
-	}
-
-	void ReviveFx::DrawBefore2D()
+	void ReviveFx::DrawBefore2D(const std::uint8_t*)
 	{
 		// The source fades the pass in and out with the vision transition
 		const auto now = std::chrono::steady_clock::now();
@@ -328,11 +308,7 @@ namespace Components
 			return;
 		}
 
-		const auto backEndData = *reinterpret_cast<const std::uint8_t* const*>(Utils::Hook::Rebase(backEndDataPointer));
-
-		if (!backEndData
-			|| (backEndData[backEndData_drawType] & drawType3D) == 0
-			|| *reinterpret_cast<const std::uint32_t*>(backEndData + backEndData_viewInfoCount) == 0)
+		if (RendererScenePass::ViewCount() == 0)
 		{
 			return;
 		}
@@ -399,16 +375,9 @@ namespace Components
 			return;
 		}
 
-		if (!Utils::Hook::BranchesTo(RB_Draw3D_RB_DrawView2DCall, RB_DrawView2D, HOOK_CALL)
-			|| !Utils::Hook::MatchesBytes(RB_Draw3D_BackEndDataLoad, backEndDataLoad, sizeof(backEndDataLoad)))
+		if (!RendererScenePass::Add(DrawBefore2D))
 		{
 			Logger::Error("revivefx: RB_Draw3D does not read as expected, no revive pass\n");
-			return;
-		}
-
-		if (!view2DHook.Initialize(RB_Draw3D_RB_DrawView2DCall, reinterpret_cast<void*>(RB_DrawView2D_Hk), HOOK_CALL)->Install()->IsInstalled())
-		{
-			Logger::Error("revivefx: could not seat the view 2D hook, no revive pass\n");
 			return;
 		}
 

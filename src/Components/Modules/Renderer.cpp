@@ -8,9 +8,16 @@
 #include "Scheduler.hpp"
 #include "RendererDepthBias.hpp"
 #include "RendererSceneCopy.hpp"
+#include "RendererUpgrades.hpp"
+#include "RendererPicmip.hpp"
+#include "RendererReflections.hpp"
+#include "RendererShadowSampler.hpp"
+#include "RendererShadowSize.hpp"
+#include "RendererShadowSoftness.hpp"
 #include "RendererSunShadow.hpp"
 #include "RendererArchitecture.hpp"
 #include "FxSpotlight.hpp"
+#include "Remix/Remix.hpp"
 
 extern "C"
 {
@@ -138,6 +145,11 @@ namespace Components
 	void Renderer::OnNextBackendFrame(const std::function<BackendCallback>& callback)
 	{
 		singleBackendFrameSignal.push_back(callback);
+	}
+
+	void Renderer::OnTextureLoaded(const Game::GfxImageLoadDef* loadDef, const Game::GfxImage* image)
+	{
+		RendererReflections::OnTextureLoaded(loadDef, image);
 	}
 
 	void Renderer::OnBackendFrame(const std::function<BackendCallback>& callback)
@@ -348,6 +360,38 @@ namespace Components
 		if (!RendererSunShadow::Install())
 		{
 			Logger::Error("renderer: the choice of shadowed lights differs; models lit by the sun flash when no sunlit ground is in view\n");
+		}
+
+		Events::OnDvarInit(RendererUpgrades::Register);
+
+		if (!RendererPicmip::Install())
+		{
+			Logger::Error("renderer: the texture size calls differ; the engine picks picmip from the card's own memory\n");
+		}
+
+		if (!RendererShadowSize::Install())
+		{
+			Logger::Error("renderer: the shadow map sizes differ; shadows stay at the original size\n");
+		}
+
+		if (!RendererShadowSoftness::Install())
+		{
+			Logger::Error("renderer: the shadow set-up differs; shadow edges stay as hard as they were\n");
+		}
+
+		if (!Remix::Remix::IsActive())
+		{
+			OnBackendFrame(RendererShadowSampler::Watch);
+			OnDeviceRecoveryBegin(RendererShadowSampler::Release);
+
+			if (RendererReflections::Install())
+			{
+				OnBackendFrame(RendererReflections::Choose);
+			}
+			else
+			{
+				Logger::Error("renderer: the image upload differs; the reflections of converted maps stay as bright as they came\n");
+			}
 		}
 
 		if (!FxSpotlight::Install())

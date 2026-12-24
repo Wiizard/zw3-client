@@ -1008,15 +1008,24 @@ namespace Components
 	{
 		Window::PumpLoadingEvents();
 
+		// The image keeps its texture where it had the data
+		const auto* const data = *loadDef;
+
 		if (!ShouldStageUploads())
 		{
 			Game::Load_Texture(loadDef, image);
-			return;
+		}
+		else
+		{
+			ImageUploadScope scope(image);
+			Game::Load_Texture(loadDef, image);
+			scope.Finish();
 		}
 
-		ImageUploadScope scope(image);
-		Game::Load_Texture(loadDef, image);
-		scope.Finish();
+		if (data && data->resourceSize)
+		{
+			Renderer::OnTextureLoaded(data, image);
+		}
 	}
 
 	bool D3D9Ex::LoadImageWithReader(Game::GfxImage* image, Game::ImageFileReader_t reader)

@@ -320,7 +320,9 @@
     <ClInclude Include="..\src\Components\Modules\RawFiles.hpp" />
     <ClInclude Include="..\src\Components\Modules\RawMouse.hpp" />
     <ClInclude Include="..\src\Components\Modules\Renderer.hpp" />
+    <ClInclude Include="..\src\Components\Modules\ModelMaterial.hpp" />
     <ClInclude Include="..\src\Components\Modules\ReflectionProbe.hpp" />
+    <ClInclude Include="..\src\Components\Modules\RendererMaterials.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererPicmip.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererReflections.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererSceneDepth.hpp" />

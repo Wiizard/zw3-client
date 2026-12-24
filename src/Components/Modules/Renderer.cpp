@@ -11,6 +11,7 @@
 #include "RendererUpgrades.hpp"
 #include "RendererPicmip.hpp"
 #include "RendererReflections.hpp"
+#include "RendererMaterials.hpp"
 #include "RendererShadowSampler.hpp"
 #include "RendererShadowSize.hpp"
 #include "RendererShadowSoftness.hpp"
@@ -383,6 +384,16 @@ namespace Components
 		{
 			OnBackendFrame(RendererShadowSampler::Watch);
 			OnDeviceRecoveryBegin(RendererShadowSampler::Release);
+
+			if (RendererMaterials::Install())
+			{
+				Events::OnDvarInit(RendererMaterials::Register);
+				OnBackendFrame(RendererMaterials::Report);
+			}
+			else
+			{
+				Logger::Error("renderer: the shader calls differ; models keep the engine's materials\n");
+			}
 
 			if (RendererReflections::Install())
 			{

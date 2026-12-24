@@ -630,7 +630,13 @@
     <ClInclude Include="..\src\Components\Modules\Renderer.hpp">
       <Filter>Components\Modules</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\ModelMaterial.hpp">
+      <Filter>Components\Modules</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\Components\Modules\ReflectionProbe.hpp">
+      <Filter>Components\Modules</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\RendererMaterials.hpp">
       <Filter>Components\Modules</Filter>
     </ClInclude>
     <ClInclude Include="..\src\Components\Modules\RendererPicmip.hpp">

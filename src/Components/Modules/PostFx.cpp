@@ -8,7 +8,9 @@
 #include "FileSystem.hpp"
 #include "Logger.hpp"
 #include "Renderer.hpp"
+#include "RendererCamera.hpp"
 #include "RendererDepthBias.hpp"
+#include "RendererMaterials.hpp"
 #include "RendererQuality.hpp"
 #include "RendererSceneDepth.hpp"
 #include "RendererScenePass.hpp"
@@ -26,6 +28,9 @@ namespace Components
 	Dvar::Var PostFx::r_postFx_bloomThreshold;
 	Dvar::Var PostFx::r_postFx_sharpen;
 	Dvar::Var PostFx::r_postFx_contrast;
+	Dvar::Var PostFx::r_postFx_clarity;
+	Dvar::Var PostFx::r_postFx_calm;
+	Dvar::Var PostFx::r_postFx_reflections;
 	Dvar::Var PostFx::r_postFx_saturation;
 	Dvar::Var PostFx::r_postFx_splitTone;
 	Dvar::Var PostFx::r_postFx_grain;
@@ -93,7 +98,7 @@ namespace Components
 	bool PostFx::IsDepthWanted()
 	{
 		return RendererUpgrades::IsOn() && r_postFx.Get<bool>()
-			&& (r_postFx_ssao.Get<float>() > 0.0f || r_postFx_contactShadows.Get<float>() > 0.0f || r_postFx_godRays.Get<float>() > 0.0f || r_postFx_fog.Get<float>() > 0.0f);
+			&& (r_postFx_calm.Get<bool>() || r_postFx_reflections.Get<float>() > 0.0f || r_postFx_ssao.Get<float>() > 0.0f || r_postFx_contactShadows.Get<float>() > 0.0f || r_postFx_godRays.Get<float>() > 0.0f || r_postFx_fog.Get<float>() > 0.0f);
 	}
 
 	template <typename T>
@@ -187,7 +192,49 @@ namespace Components
 
 		FindSun(axes, view);
 
+		if (RendererCamera::hasPrevious)
+		{
+			const auto parts = RendererCamera::ToPrevious([](const std::array<float, 3>& seen) { return RendererCamera::current.TurnBack(seen); });
+
+			for (std::size_t row = 0; row < 3; ++row)
+			{
+				for (std::size_t column = 0; column < 4; ++column)
+				{
+					view.previous[row][column] = parts[column][row];
+				}
+			}
+
+			view.hasPrevious = true;
+		}
+
 		return view;
+	}
+
+	// Before the scene is drawn: hands the last frame's reflections to the shaders of the floors
+	static void BeginView()
+	{
+		IDirect3DDevice9* const device = *Game::dx_device;
+		auto* const reflections = RendererCamera::hasPrevious && PostFx::AreReflectionsWanted() ? pass.Reflections() : nullptr;
+
+		if (!device || !reflections)
+		{
+			RendererMaterials::floorReflections = nullptr;
+			return;
+		}
+
+		const auto parts = RendererCamera::ToPrevious([](const std::array<float, 3>& place) { return place; });
+		float constants[4][4];
+
+		for (std::size_t n = 0; n < 4; ++n)
+		{
+			constants[n][0] = 0.5f * (parts[n][0] + parts[n][2]);
+			constants[n][1] = 0.5f * (parts[n][2] - parts[n][1]);
+			constants[n][2] = 0.0f;
+			constants[n][3] = parts[n][2];
+		}
+
+		device->SetPixelShaderConstantF(FloorReflection::firstConstant, &constants[0][0], 4);
+		RendererMaterials::floorReflections = reflections;
 	}
 
 	// Slow, it waits for the GPU
@@ -247,12 +294,24 @@ namespace Components
 		return text;
 	}
 
+	bool PostFx::IsCalmWanted()
+	{
+		return RendererUpgrades::IsOn() && r_postFx.Get<bool>() && r_postFx_calm.Get<bool>();
+	}
+
+	// The light quality goes without
+	bool PostFx::AreReflectionsWanted()
+	{
+		return RendererUpgrades::IsOn() && r_postFx.Get<bool>() && r_postFx_reflections.Get<float>() > 0.0f && !RendererQuality::IsLight();
+	}
+
 	void PostFx::DrawBefore2D(const std::uint8_t* viewInfo)
 	{
 		const auto viewCount = RendererScenePass::ViewCount();
 
 		if (viewCount == 0 || !RendererUpgrades::IsOn() || !r_postFx.Get<bool>())
 		{
+			pass.Forget();
 			return;
 		}
 
@@ -277,11 +336,14 @@ namespace Components
 			.bloomThreshold = r_postFx_bloomThreshold.Get<float>(),
 			.sharpen = r_postFx_sharpen.Get<float>(),
 			.contrast = r_postFx_contrast.Get<float>(),
+			.clarity = r_postFx_clarity.Get<float>(),
 			.saturation = r_postFx_saturation.Get<float>(),
 			.splitTone = r_postFx_splitTone.Get<float>(),
 			.grain = r_postFx_grain.Get<float>(),
 			.vignette = r_postFx_vignetteStrength.Get<float>(),
 			.lut = r_postFx_lut.Get<float>(),
+			.isCalm = IsCalmWanted(),
+			.reflections = AreReflectionsWanted() ? r_postFx_reflections.Get<float>() : 0.0f,
 			.occlusion = r_postFx_ssao.Get<float>(),
 			.contact = r_postFx_contactShadows.Get<float>(),
 			.occlusionRadius = r_postFx_ssaoRadius.Get<float>(),
@@ -292,11 +354,20 @@ namespace Components
 
 		const auto view = ReadView(viewInfo);
 
-		if (isInfoWanted.exchange(false))
+		if (isInfoWanted)
 		{
 			Logger::Print("postfx: depth {}\n", DescribeDepth(device, view.depth));
 			Logger::Print("postfx: view {:.3f} x {:.3f}, up {:.2f} {:.2f} {:.2f}, eye {:.0f} above the fog, sun at {:.2f} {:.2f}, visible {:.2f}, colour {:.2f} {:.2f} {:.2f}\n",
 				view.tangentX, view.tangentY, view.up[0], view.up[1], view.up[2], view.eyeHeight, view.sun[0], view.sun[1], view.sunVisibility, view.sunColor[0], view.sunColor[1], view.sunColor[2]);
+		}
+
+		const bool isInfoShown = isInfoWanted.exchange(false);
+
+		if (isInfoShown)
+		{
+			Logger::Print("postfx: last camera {}, picture shifted by {:.2f} {:.2f} pixels, {} floors reflect, eye at {:.0f} {:.0f} {:.0f}\n", RendererCamera::hasPrevious ? "known" : "unknown",
+				RendererCamera::shift[0], RendererCamera::shift[1], RendererMaterials::floorReflections ? "shiny" : "no",
+				RendererCamera::current.origin[0], RendererCamera::current.origin[1], RendererCamera::current.origin[2]);
 		}
 
 		std::shared_ptr<const PostFxLut> lut;
@@ -324,6 +395,9 @@ namespace Components
 		r_postFx_bloomThreshold = Dvar::Register("r_postFx_bloomThreshold", 0.7f, 0.0f, 1.0f, Game::DVAR_ARCHIVE, "Brightness from which a spot glows");
 		r_postFx_sharpen = Dvar::Register("r_postFx_sharpen", 0.5f, 0.0f, 1.0f, Game::DVAR_ARCHIVE, "Bring out fine detail");
 		r_postFx_contrast = Dvar::Register("r_postFx_contrast", 0.15f, 0.0f, 1.0f, Game::DVAR_ARCHIVE, "Lift everything above the shadows, which stay as they are");
+		r_postFx_clarity = Dvar::Register("r_postFx_clarity", 0.6f, 0.0f, 2.0f, Game::DVAR_ARCHIVE, "Contrast between things and what is around them, against a hazy picture");
+		r_postFx_calm = Dvar::Register("r_postFx_calm", true, Game::DVAR_ARCHIVE, "Put several frames together, against flickering fences, wires and edges");
+		r_postFx_reflections = Dvar::Register("r_postFx_reflections", 1.0f, 0.0f, 1.0f, Game::DVAR_ARCHIVE, "Shiny floors mirror what stands on them. Not in the light quality");
 		r_postFx_saturation = Dvar::Register("r_postFx_saturation", 0.1f, -1.0f, 1.0f, Game::DVAR_ARCHIVE, "Add or take away colour, muted colours first");
 		r_postFx_splitTone = Dvar::Register("r_postFx_splitTone", 0.5f, 0.0f, 2.0f, Game::DVAR_ARCHIVE, "Cool shadows against warm highlights");
 		r_postFx_grain = Dvar::Register("r_postFx_grain", 0.03f, 0.0f, 0.5f, Game::DVAR_ARCHIVE, "Film grain");
@@ -355,6 +429,11 @@ namespace Components
 			Logger::Error("postfx: the choice of the depth pass differs, no ambient occlusion, light shafts or fog\n");
 		}
 
+		if (!RendererCamera::Install(IsCalmWanted, BeginView))
+		{
+			Logger::Error("postfx: the start of a view differs, no calmer picture and no reflecting floors\n");
+		}
+
 		Events::OnDvarInit([]
 		{
 			RegisterDvars();
@@ -369,6 +448,7 @@ namespace Components
 		Renderer::OnDeviceRecoveryBegin([]
 		{
 			pass.Release();
+			RendererMaterials::floorReflections = nullptr;
 			isFailureReported = false;
 		});
 

@@ -6,7 +6,7 @@
 
 #include "ModelMaterial.hpp"
 
-// Walls and floors up close were a blur, for their images have only so many pixels. Their shaders
+// Walls, floors and models up close were a blur, for their images have only so many pixels. Their shaders
 // now multiply the colour with a fine grain that repeats several times within the image.
 //
 // The grain is painted into the largest mip levels only and runs out to an even grey below them.
@@ -14,22 +14,25 @@
 // distance that would have to fit every map. On average it leaves the brightness as it is.
 namespace Components::SurfaceDetail
 {
-	constexpr std::uint32_t unit = 15; // The engine's shaders for walls use none above the tenth
+	constexpr std::uint32_t unit = 15; // The engine's shaders for walls and models use none above the tenth
 	constexpr std::uint32_t size = 512;
 	constexpr std::uint32_t levelCount = 10;
 	constexpr float repeats = 7.0f; // Within one image
 	constexpr float strength = 0.55f;
+	constexpr float modelStrength = 0.4f; // Cloth and skin are finer than concrete
+	constexpr std::uint32_t neutral = 0x80808080; // A grain of this colour changes nothing
 
 	// How much of the grain each level keeps
 	constexpr std::array<float, levelCount> kept = { 1.0f, 1.0f, 0.8f, 0.4f, 0.12f };
 
-	// Nothing for a shader that has no lightmap, or that reads its image differently than expected
-	inline std::optional<ModelMaterial::Tokens> Improve(const std::uint32_t* tokens, std::size_t count)
+	// Nothing for a shader that lights something else, or that reads its image differently than expected
+	inline std::optional<ModelMaterial::Tokens> Improve(const std::uint32_t* tokens, std::size_t count, bool isModel = false)
 	{
 		using namespace ModelMaterial::Detail;
+		const float amount = isModel ? modelStrength : strength;
 		Shader shader{ tokens, {} };
 
-		if (count < 2 || tokens[0] != version30 || !shader.Read(count) || shader.colour == none || shader.lightmap == none
+		if (count < 2 || tokens[0] != version30 || !shader.Read(count) || shader.colour == none || (isModel ? shader.modelLighting : shader.lightmap) == none
 			|| std::popcount(shader.temps) > 31 || shader.constants.count() + 1 > shader.constants.size())
 		{
 			return {};
@@ -82,7 +85,7 @@ namespace Components::SurfaceDetail
 		ModelMaterial::Tokens code;
 		code.reserve(count + 32);
 		code.assign(tokens, tokens + all.front().at);
-		EmitConstant(code, constantAt, repeats, strength, 1.0f - strength * 0.5f, 0.0f);
+		EmitConstant(code, constantAt, repeats, amount, 1.0f - amount * 0.5f, 0.0f);
 		Emit(code, Dcl, { flat, sampler | 15u << 16 });
 
 		for (std::size_t n = 0; n < all.size(); ++n)
@@ -93,8 +96,9 @@ namespace Components::SurfaceDetail
 			if (n == load)
 			{
 				const auto loaded = Number(from[1]);
-				Emit(code, Mul, { To(grainAt, 15), from[2], Only(constant, 0) });
-				Emit(code, Tex, { To(grainAt, 15), From(grain), From(sampler) });
+				// Models have no more than these two of the coordinates
+				Emit(code, Mul, { To(grainAt, 3), from[2], Only(constant, 0) });
+				Emit(code, Tex, { To(grainAt, 15), From(grain, swizzleXYYY), From(sampler) });
 				Emit(code, Mad, { To(grainAt, 1), Only(grain, 0), Only(constant, 1), Only(constant, 2) });
 				Emit(code, Mul, { To(loaded, maskXYZ), From(Register(Temp, loaded)), Only(grain, 0) });
 			}

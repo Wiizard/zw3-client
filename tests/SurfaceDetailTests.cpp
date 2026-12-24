@@ -1,4 +1,4 @@
-// Adds the grain to the wall shaders in a folder and draws with one of them, before and after
+// Rewrites the shaders of walls, floors and effects in a folder and draws with some of them, before and after
 
 #include <windows.h>
 #include <d3d9.h>
@@ -10,6 +10,8 @@
 #include <fstream>
 #include <iterator>
 
+#include "../src/Components/Modules/FloorReflection.hpp"
+#include "../src/Components/Modules/SoftEffects.hpp"
 #include "../src/Components/Modules/SurfaceDetail.hpp"
 
 using namespace Components;
@@ -218,7 +220,7 @@ int main(int argc, char** argv)
 			return 1;
 		}
 
-		unsigned int seen = 0, improved = 0, refused = 0, cut = 0, both = 0;
+		unsigned int seen = 0, improved = 0, refused = 0, cut = 0, both = 0, models = 0, modelsWithGrain = 0, floors = 0, effects = 0, feathers = 0;
 
 		for (const auto& entry : std::filesystem::directory_iterator(argv[1]))
 		{
@@ -230,20 +232,48 @@ int main(int argc, char** argv)
 			for (std::size_t part = 2; part < tokens.size(); part += 97)
 			{
 				const ModelMaterial::Tokens some(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(part));
-				cut += SurfaceDetail::Improve(some.data(), some.size()).has_value();
+				cut += SurfaceDetail::Improve(some.data(), some.size()).has_value() + SoftEffects::Improve(some.data(), some.size()).has_value() + FloorReflection::Improve(some.data(), some.size()).has_value();
 			}
+
+			const auto model = ModelMaterial::Improve(tokens.data(), tokens.size());
+
+			if (model)
+			{
+				++models;
+				const auto grained = SurfaceDetail::Improve(model->tokens.data(), model->tokens.size(), true);
+				IDirect3DPixelShader9* shader = nullptr;
+				modelsWithGrain += grained.has_value();
+				if (grained && FAILED(device->CreatePixelShader(reinterpret_cast<const DWORD*>(grained->data()), &shader))) ++refused;
+				if (shader) shader->Release();
+			}
+
+			const auto create = [&](const std::optional<ModelMaterial::Tokens>& code)
+			{
+				IDirect3DPixelShader9* shader = nullptr;
+				if (code && FAILED(device->CreatePixelShader(reinterpret_cast<const DWORD*>(code->data()), &shader))) ++refused;
+				if (shader) shader->Release();
+				return code.has_value();
+			};
+			const std::string_view text(reinterpret_cast<const char*>(tokens.data()), tokens.size() * 4);
+			feathers += text.find("featherParms") != std::string_view::npos;
+			effects += create(SoftEffects::Improve(tokens.data(), tokens.size()));
 
 			const auto result = SurfaceDetail::Improve(tokens.data(), tokens.size());
 			if (!result) continue;
+			floors += create(FloorReflection::Improve(result->data(), result->size()));
 			++improved;
-			both += ModelMaterial::Improve(tokens.data(), tokens.size()).has_value();
+			both += model.has_value();
 
 			IDirect3DPixelShader9* shader = nullptr;
 			if (FAILED(device->CreatePixelShader(reinterpret_cast<const DWORD*>(result->data()), &shader))) ++refused;
 			if (shader) shader->Release();
 		}
 
-		std::printf("        %u shaders, %u of walls improved, %u refused\n", seen, improved, refused);
+		std::printf("        %u shaders, %u of walls improved, %u of %u models get a grain, %u refused\n", seen, improved, modelsWithGrain, models, refused);
+		std::printf("        %u of the walls can reflect, %u of %u effects get softer\n", floors, effects, feathers);
+		Check(floors > 500, "floors with a reflection can take a real one");
+		Check(effects * 10 > feathers * 7, "effects that fade by distance get softer");
+		Check(modelsWithGrain * 10 > models * 9, "models get the grain as well");
 		Check(improved > 0 && refused == 0, "Direct3D takes every improved shader");
 		Check(cut == 0, "a shader without its end stays as it is");
 		Check(both == 0, "no shader is both a wall's and a model's");

@@ -20,7 +20,7 @@ float4 bloomControl : register(c1);
 float4 gradeControl : register(c2);
 // Composite: x grain, y vignette, z grain seed, w bloom intensity
 float4 filmControl : register(c3);
-// Composite: x scale and y offset into the LUT, z its strength
+// Composite: x scale and y offset into the LUT, z its strength, w strength of the clarity
 float4 lutControl : register(c4);
 
 // xy tangent of half the field of view, z nearer than this is the player's own gun, w farther is sky
@@ -34,6 +34,13 @@ float4 fogControl : register(c8);
 // xy where the sun is on the screen, z strength, w width of the screen over its height
 float4 sunControl : register(c9);
 float4 sunColor : register(c10);
+
+// Take a place in this view to the last picture: x, y and w before the division
+float4 previousX : register(c11);
+float4 previousY : register(c12);
+float4 previousW : register(c13);
+// x 1 when several frames were put together, which leaves no jagged edges
+float4 calmControl : register(c14);
 
 static const float3 luminance = float3(0.2126, 0.7152, 0.0722);
 
@@ -52,7 +59,8 @@ float3 Source(float2 uv)
 
 float Depth(float2 uv)
 {
-	const float depth = tex2Dlod(depthMap, float4(uv, 0.0, 0.0)).r;
+	// The engine writes the player's gun with a negative distance
+	const float depth = abs(tex2Dlod(depthMap, float4(uv, 0.0, 0.0)).r);
 
 	// Where nothing was drawn is the sky
 	return depth > 0.001 ? depth : 1000000.0;
@@ -104,6 +112,21 @@ float Obscurance(float2 uv, float3 position, float3 normal, float turn, float ra
 	return sum * 2.5 / samples;
 }
 
+// The surface from its neighbours, on each axis the one that lies on the same surface
+float3 SurfaceNormal(float2 uv, float3 position)
+{
+	const float2 t = sourceTexel.xy;
+	const float3 right = ViewPosition(uv + float2(t.x, 0), Depth(uv + float2(t.x, 0))) - position;
+	const float3 left = position - ViewPosition(uv - float2(t.x, 0), Depth(uv - float2(t.x, 0)));
+	const float3 down = ViewPosition(uv + float2(0, t.y), Depth(uv + float2(0, t.y))) - position;
+	const float3 up = position - ViewPosition(uv - float2(0, t.y), Depth(uv - float2(0, t.y)));
+	const float3 alongX = abs(right.z) < abs(left.z) ? right : left;
+	const float3 alongY = abs(down.z) < abs(up.z) ? down : up;
+	const float3 normal = normalize(cross(alongX, alongY));
+
+	return dot(normal, position) > 0.0 ? -normal : normal;
+}
+
 // Shade in corners and under things, at half the size. x: what is left of the light, y: the depth for the blur
 float4 Occlude(float2 pixelUv, uniform int wideSamples, uniform int closeSamples)
 {
@@ -113,18 +136,8 @@ float4 Occlude(float2 pixelUv, uniform int wideSamples, uniform int closeSamples
 
 	[branch] if (depth > viewControl.z && depth < occlusionFadeEnd)
 	{
-		const float2 t = sourceTexel.xy;
 		const float3 position = ViewPosition(uv, depth);
-
-		// The surface from its neighbours, on each axis the one that lies on the same surface
-		const float3 right = ViewPosition(uv + float2(t.x, 0), Depth(uv + float2(t.x, 0))) - position;
-		const float3 left = position - ViewPosition(uv - float2(t.x, 0), Depth(uv - float2(t.x, 0)));
-		const float3 down = ViewPosition(uv + float2(0, t.y), Depth(uv + float2(0, t.y))) - position;
-		const float3 up = position - ViewPosition(uv - float2(0, t.y), Depth(uv - float2(0, t.y)));
-		const float3 alongX = abs(right.z) < abs(left.z) ? right : left;
-		const float3 alongY = abs(down.z) < abs(up.z) ? down : up;
-		float3 normal = normalize(cross(alongX, alongY));
-		normal *= dot(normal, position) > 0.0 ? -1.0 : 1.0;
+		const float3 normal = SurfaceNormal(uv, position);
 
 		const float2 pixel = floor(uv * sourceTexel.zw * 0.5);
 		const float turn = frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715)))) * 6.2831853;
@@ -174,6 +187,236 @@ float4 OcclusionBlur(float2 uv : TEXCOORD0) : COLOR
 	}
 
 	return float4(sum / total, center.y, 0.0, 1.0);
+}
+
+// ---- Calmer picture ----
+//
+// Fences, wires and edges flicker from frame to frame because each frame hits them elsewhere. The engine
+// draws every frame shifted by a part of a pixel, and this adds them up: each place is looked up where it
+// was in the last picture. Only the camera's movement is followed. What moves by itself no longer fits
+// the colours around the pixel, and what does not fit them is dropped, so nothing leaves a trail.
+
+sampler2D historyMap : register(s7);
+
+float3 ToYcc(float3 c)
+{
+	return float3(dot(c, float3(0.25, 0.5, 0.25)), dot(c, float3(0.5, 0.0, -0.5)), dot(c, float3(-0.25, 0.5, -0.25)));
+}
+
+float3 FromYcc(float3 c)
+{
+	return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+}
+
+// Catmull-Rom in five reads. A linear read would blur the picture a little more in every frame of a turn.
+float3 History(float2 uv)
+{
+	const float2 at = uv * sourceTexel.zw;
+	const float2 middle = floor(at - 0.5) + 0.5;
+	const float2 f = at - middle;
+	const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+	const float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+	const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+	const float2 w3 = f * f * (-0.5 + 0.5 * f);
+	const float2 w12 = w1 + w2;
+	const float2 near = (middle - 1.0) * sourceTexel.xy;
+	const float2 inner = (middle + w2 / w12) * sourceTexel.xy;
+	const float2 far = (middle + 2.0) * sourceTexel.xy;
+
+	float4 sum = float4(tex2Dlod(historyMap, float4(inner, 0.0, 0.0)).rgb, 1.0) * (w12.x * w12.y);
+	sum += float4(tex2Dlod(historyMap, float4(inner.x, near.y, 0.0, 0.0)).rgb, 1.0) * (w12.x * w0.y);
+	sum += float4(tex2Dlod(historyMap, float4(near.x, inner.y, 0.0, 0.0)).rgb, 1.0) * (w0.x * w12.y);
+	sum += float4(tex2Dlod(historyMap, float4(far.x, inner.y, 0.0, 0.0)).rgb, 1.0) * (w3.x * w12.y);
+	sum += float4(tex2Dlod(historyMap, float4(inner.x, far.y, 0.0, 0.0)).rgb, 1.0) * (w12.x * w3.y);
+
+	return max(sum.rgb / sum.a, 0.0);
+}
+
+// The light one looks at the four neighbours beside the pixel instead of all eight
+float4 AddUp(float2 uv, uniform bool isLight)
+{
+	const float2 t = sourceTexel.xy;
+	const float3 center = ToYcc(Source(uv));
+	float3 low = center, high = center, sum = center, squares = center * center;
+
+	for (int y = -1; y <= 1; ++y)
+	{
+		for (int x = -1; x <= 1; ++x)
+		{
+			if (isLight ? abs(x) + abs(y) == 1 : (x != 0 || y != 0))
+			{
+				const float3 other = ToYcc(Source(uv + t * float2(x, y)));
+				low = min(low, other);
+				high = max(high, other);
+				sum += other;
+				squares += other * other;
+			}
+		}
+	}
+
+	// An edge belongs to what is nearest, or it would stay behind when the background moves
+	float2 nearest = uv;
+	float depth = Depth(uv);
+
+	for (int i = 0; i < (isLight ? 2 : 4); ++i)
+	{
+		const float side = i % 2 ? -1.0 : 1.0;
+		const float2 at = uv + t * float2(side, i < 2 ? side : -side);
+		const float other = Depth(at);
+		nearest = other < depth ? at : nearest;
+		depth = min(depth, other);
+	}
+
+	// The gun moves with the camera
+	float2 before = uv;
+
+	if (depth > viewControl.z)
+	{
+		const float4 place = float4(ViewPosition(nearest, min(depth, viewControl.w)), 1.0);
+		const float3 seen = float3(dot(previousX, place), dot(previousY, place), dot(previousW, place));
+		before += seen.xy / max(seen.z, 0.01) * float2(0.5, -0.5) + 0.5 - nearest;
+	}
+
+	const float count = isLight ? 5.0 : 9.0;
+	const float3 mean = sum / count;
+	const float3 spread = sqrt(max(squares / count - mean * mean, 0.0)) * 1.25;
+	low = max(low, mean - spread);
+	high = min(high, mean + spread);
+
+	const float moved = length((before - uv) * sourceTexel.zw);
+	float3 past = 0.0;
+
+	[branch] if (moved < 0.01)
+	{
+		past = tex2Dlod(historyMap, float4(uv, 0.0, 0.0)).rgb;
+	}
+	else
+	{
+		past = History(before);
+	}
+
+	const float3 last = clamp(ToYcc(past), low, high);
+	float weight = lerp(0.1, 0.2, saturate(moved / 24.0));
+
+	// A single bright frame counts for less, or lamps behind a fence would flicker
+	const float now = weight / (1.0 + center.x);
+	const float then = (1.0 - weight) / (1.0 + last.x);
+	const float isOutside = any(before != saturate(before));
+
+	return float4(FromYcc(lerp(lerp(last, center, now / (now + then)), center, isOutside)), 1.0);
+}
+
+float4 Temporal(float2 uv : TEXCOORD0) : COLOR
+{
+	return AddUp(uv, false);
+}
+
+float4 TemporalLight(float2 uv : TEXCOORD0) : COLOR
+{
+	return AddUp(uv, true);
+}
+
+// ---- Reflecting floors ----
+//
+// What a level floor mirrors, from the picture itself. The engine's own floor shaders read the result
+// (FloorReflection.hpp) in place of the still picture of their surroundings, so gloss and angle decide
+// how much of it shows. rgb is multiplied with a, how sure the find is.
+
+static const int mirrorSteps = 28;
+static const float mirrorFirstStep = 4.0;
+static const float mirrorGrowth = 1.18;
+static const float mirrorFar = 2500.0;
+
+float2 ScreenPosition(float3 position)
+{
+	return float2(position.x / viewControl.x, -position.y / viewControl.y) / position.z * 0.5 + 0.5;
+}
+
+float4 Mirror(float2 pixelUv : TEXCOORD0) : COLOR
+{
+	const float2 uv = TexelCenter(pixelUv);
+	const float depth = Depth(uv);
+	float4 result = 0.0;
+
+	[branch] if (depth > viewControl.z && depth < mirrorFar)
+	{
+		const float3 position = ViewPosition(uv, depth);
+		const float level = smoothstep(0.9, 0.97, dot(SurfaceNormal(uv, position), upControl.xyz));
+
+		[branch] if (level > 0.0)
+		{
+			// Of an even floor: the slope of each single pixel is too rough to aim with
+			const float3 direction = reflect(normalize(position), upControl.xyz);
+			const float2 pixel = floor(uv * sourceTexel.zw * 0.5);
+			float size = mirrorFirstStep * (0.5 + frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715)))));
+			float travel = size;
+			float hit = 0.0;
+
+			[loop] for (int i = 0; i < mirrorSteps; ++i)
+			{
+				const float3 at = position + direction * travel;
+				const float2 screen = ScreenPosition(at);
+
+				if (at.z < viewControl.z || any(screen != saturate(screen)))
+				{
+					break;
+				}
+
+				const float scene = Depth(screen);
+				const float behind = at.z - scene;
+
+				if (scene > viewControl.z && behind > 0.3 + at.z * 0.002 && behind < size * 1.5 + 8.0)
+				{
+					hit = 1.0;
+					break;
+				}
+
+				size *= mirrorGrowth;
+				travel += size;
+			}
+
+			[branch] if (hit > 0.0)
+			{
+				float reach = size;
+				float end = travel;
+
+				[loop] for (int j = 0; j < 5; ++j)
+				{
+					reach *= 0.5;
+					const float3 at = position + direction * (end - reach);
+					end -= at.z - Depth(ScreenPosition(at)) > 0.0 ? reach : 0.0;
+				}
+
+				const float3 found = position + direction * end;
+				const float2 screen = ScreenPosition(found);
+				const float2 inside = min(screen, 1.0 - screen);
+				const float gap = abs(found.z - Depth(screen));
+
+				// Nothing may end at a line: neither at the border of the picture nor with the distance
+				const float sure = level * smoothstep(0.0, 0.1, inside.x) * smoothstep(0.0, 0.15, inside.y)
+					* (1.0 - smoothstep(mirrorFar * 0.6, mirrorFar, depth)) * (1.0 - smoothstep(4.0, 16.0, gap - found.z * 0.01));
+				result = float4(Source(screen) * sure, sure);
+			}
+		}
+	}
+
+	return result;
+}
+
+// No floor is polished glass
+float4 MirrorBlur(float2 uv : TEXCOORD0) : COLOR
+{
+	const float2 t = sourceTexel.xy;
+	float4 sum = tex2Dlod(sourceMap, float4(uv, 0.0, 0.0)) * 2.0;
+
+	for (int i = 0; i < 8; ++i)
+	{
+		float2 offset;
+		sincos(i * 0.7853982 + 0.39, offset.y, offset.x);
+		sum += tex2Dlod(sourceMap, float4(uv + offset * t * (i % 2 ? 1.6 : 3.2), 0.0, 0.0));
+	}
+
+	return sum * 0.1 * bloomControl.x;
 }
 
 // The bright sky around the sun, which the light shafts are drawn out of
@@ -647,8 +890,28 @@ float Hash(float2 pixel, float seed)
 	return frac((q.x + q.y) * q.z);
 }
 
+// Haze, painted or drawn by the engine, takes the difference between near things and what is around
+// them. This gives some of it back: a place gets brighter or darker by how much it differs from the
+// blurred picture. Large steps such as a roof against the sky already have it and would get a halo,
+// so the effect has a limit. Darker counts for less, or dark maps would lose their shadows.
+float3 Clarify(float2 uv, float3 color)
+{
+	const float luma = dot(color, luminance);
+	const float around = dot(tex2Dlod(hazeMap, float4(uv, 0.0, 0.0)).rgb, luminance);
+	const float difference = luma - around;
+	const float change = difference / (1.0 + 6.0 * abs(difference)) * (difference > 0.0 ? 1.0 : 0.6);
+	const float wanted = luma + change * lutControl.w * saturate(luma * 6.0) * (1.0 - luma);
+
+	return color * (max(wanted, 0.0) / max(luma, 0.001));
+}
+
 float3 Finish(float2 uv, float3 color, float3 glow)
 {
+	[branch] if (lutControl.w > 0.0)
+	{
+		color = Clarify(uv, color);
+	}
+
 	// Screen instead of add: the scene has no range above white to add into
 	// A lamp fills little of the picture and keeps its glow, a sky fills much of it and would lie over
 	// everything in front of it like a veil
@@ -694,6 +957,17 @@ sampler2D glowMap : register(s6);
 // sourceMap is the scene as the engine drew it, secondMap the occlusion
 float4 CompositeLight(float2 uv : TEXCOORD0) : COLOR
 {
-	const float3 color = AddAtmosphere(uv, Smooth(uv), true);
+	float3 smooth = 0.0;
+
+	[branch] if (calmControl.x > 0.0)
+	{
+		smooth = Sharpen(uv, Source(uv));
+	}
+	else
+	{
+		smooth = Smooth(uv);
+	}
+
+	const float3 color = AddAtmosphere(uv, smooth, true);
 	return float4(Finish(uv, color, tex2Dlod(glowMap, float4(uv, 0.0, 0.0)).rgb), 1.0);
 }

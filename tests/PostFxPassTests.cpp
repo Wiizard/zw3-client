@@ -196,6 +196,118 @@ namespace
 		return image;
 	}
 
+	// Of the picture the last frame left for the floors
+	Image Read(IDirect3DDevice9* device, IDirect3DTexture9* texture)
+	{
+		D3DSURFACE_DESC desc{};
+		IDirect3DSurface9 *surface = nullptr, *copy = nullptr;
+		D3DLOCKED_RECT locked{};
+		texture->GetLevelDesc(0, &desc);
+		texture->GetSurfaceLevel(0, &surface);
+		device->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &copy, nullptr);
+		device->GetRenderTargetData(surface, copy);
+		copy->LockRect(&locked, nullptr, D3DLOCK_READONLY);
+		Image image(static_cast<int>(desc.Width), static_cast<int>(desc.Height));
+		for (int y = 0; y < image.height; ++y)
+			std::copy_n(reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(locked.pBits) + static_cast<std::size_t>(y) * locked.Pitch), image.width, &image.At(0, y));
+		copy->UnlockRect();
+		copy->Release();
+		surface->Release();
+		return image;
+	}
+
+	// The camera of the last picture stood this much further to the left, in game units
+	void SetPrevious(PostFxPass::View& view, float step)
+	{
+		const float rows[3][4] = { { 1.0f / view.tangentX, 0, 0, step / view.tangentX }, { 0, 1.0f / view.tangentY, 0, 0 }, { 0, 0, 1, 0 } };
+		std::memcpy(view.previous, rows, sizeof(rows));
+		view.hasPrevious = true;
+	}
+
+	float Halton(int index, int base)
+	{
+		float value = 0, part = 1;
+		for (; index; index /= base) value += (part /= static_cast<float>(base)) * static_cast<float>(index % base);
+		return value;
+	}
+
+	// A fence of wires thinner than a pixel on a wall. Every frame hits each pixel at one point, as the game does.
+	void TestCalm(Stage& stage, const PostFxPass::Settings& off, bool isLight, const char* folder)
+	{
+		constexpr float distance = 400.0f, unit = 2.0f * tangentX * distance / depthWidth;
+		const auto wire = [](float x, float y) { const auto isNear = [](float v) { return std::abs(v - std::floor(v / 11.0f + 0.5f) * 11.0f) < 0.28f; }; return isNear(x + y * 0.31f) || isNear(x * 0.27f - y) ? 190.0f : 50.0f; };
+		const auto shot = [&](float camera, float shiftX, float shiftY)
+		{
+			Image image(depthWidth, depthHeight);
+			for (int y = 0; y < depthHeight; ++y) for (int x = 0; x < depthWidth; ++x)
+			{
+				const int value = static_cast<int>(wire((x + 0.5f + shiftX - depthWidth / 2) * unit + camera, (y + 0.5f + shiftY - depthHeight / 2) * unit));
+				image.At(x, y) = Rgb(value, value, value);
+			}
+			return image;
+		};
+		const auto truth = [&](float camera, int x, int y)
+		{
+			float sum = 0;
+			for (int j = 0; j < 8; ++j) for (int i = 0; i < 8; ++i) sum += wire((x + (i + 0.5f) / 8 - depthWidth / 2) * unit + camera, (y + (j + 0.5f) / 8 - depthHeight / 2) * unit);
+			return sum / 64;
+		};
+
+		PostFxPass::View view;
+		view.tangentX = tangentX;
+		view.tangentY = tangentY;
+		view.depth = DepthTexture(stage.device, [](float, float) { return distance; });
+		auto settings = off;
+		settings.isLight = isLight;
+		settings.isCalm = true;
+
+		for (const float step : { 0.0f, 2.3f })
+		{
+			stage.pass.Forget();
+			SetPrevious(view, step);
+			Image last(depthWidth, depthHeight), before(depthWidth, depthHeight);
+			double error = 0, raw = 0, flicker = 0, rawFlicker = 0;
+			float camera = 0;
+			for (int frame = 1; frame <= 24; ++frame, camera += step)
+			{
+				const auto input = shot(camera, Halton(frame % 8 + 1, 2) - 0.5f, Halton(frame % 8 + 1, 3) - 0.5f);
+				const auto plain = shot(camera, 0, 0);
+				const auto output = stage.Run(input, settings, nullptr, D3DMULTISAMPLE_NONE, view);
+				if (frame == 24) for (int y = 200; y < 300; ++y) for (int x = 300; x < 600; ++x)
+				{
+					const float ideal = truth(camera, x, y), idealBefore = truth(camera - step, x, y);
+					error += std::abs(output.Channel(x, y, 8) - ideal);
+					raw += std::abs(plain.Channel(x, y, 8) - ideal);
+					flicker += std::abs(output.Channel(x, y, 8) - last.Channel(x, y, 8) - (ideal - idealBefore));
+					rawFlicker += std::abs(plain.Channel(x, y, 8) - before.Channel(x, y, 8) - (ideal - idealBefore));
+				}
+				if (frame == 24 && folder) { input.Save(std::string(folder) + (step > 0 ? "\\calm-turn-raw.bmp" : "\\calm-raw.bmp")); output.Save(std::string(folder) + (step > 0 ? "\\calm-turn.bmp" : "\\calm.bmp")); }
+				last = output;
+				before = plain;
+			}
+			std::printf("        a fence, %s: error against the true picture %.1f -> %.1f, flicker %.1f -> %.1f\n", step > 0 ? "walking past" : "standing", raw / 30000, error / 30000, rawFlicker / 30000, flicker / 30000);
+			Check(error < raw * (step > 0 ? 0.75 : 0.5), step > 0 ? "a fence stays whole while walking past" : "a fence gets whole while standing");
+			Check(step > 0 ? flicker < rawFlicker * 0.6 : flicker / 30000 < 2.5, "and flickers less");
+		}
+
+		// Something crosses the picture while the camera stands still
+		stage.pass.Forget();
+		SetPrevious(view, 0.0f);
+		Image output(depthWidth, depthHeight), input(depthWidth, depthHeight);
+		for (int frame = 0; frame < 12; ++frame)
+		{
+			input = Image(depthWidth, depthHeight, Rgb(90, 90, 90));
+			for (int y = 200; y < 300; ++y) for (int x = 200 + frame * 12; x < 260 + frame * 12; ++x) input.At(x, y) = Rgb(220, 60, 30);
+			output = stage.Run(input, settings, nullptr, D3DMULTISAMPLE_NONE, view);
+		}
+		int trail = 0;
+		for (int y = 210; y < 290; ++y) for (int x = 200; x < 200 + 11 * 12 - 2; ++x) trail = std::max({ trail, std::abs(output.Channel(x, y, 16) - 90), std::abs(output.Channel(x, y, 0) - 90) });
+		std::printf("        behind something that moves: %d of 255 left, its own colour %d instead of 220\n", trail, output.Channel(200 + 11 * 12 + 30, 250, 16));
+		Check(trail <= 3 && std::abs(output.Channel(200 + 11 * 12 + 30, 250, 16) - 220) <= 3, "what moves leaves no trail");
+		stage.pass.Forget();
+		view.depth->Release();
+	}
+
 	void TestLutParser()
 	{
 		std::string text = "\xEF\xBB\xBFTITLE \"x\"\r\n# note\r\nLUT_3D_SIZE 2\r\nDOMAIN_MIN 0 0 0\r\nDOMAIN_MAX 1.0 1.0 1.0\r\n";
@@ -326,11 +438,39 @@ int main(int argc, char** argv)
 		Check(std::abs(without.Channel(32, 32, 16) - 200) <= 1, "without a LUT nothing is mapped");
 	}
 
+	for (const bool isLight : { false, true })
+	{
+		// Bars that a haze has nearly hidden, on a dark and a bright side, with an even stripe between them
+		Image hazy(960, 540);
+		for (int y = 0; y < hazy.height; ++y) for (int x = 0; x < hazy.width; ++x)
+		{
+			const int middle = x < 480 ? 60 : 170, bar = x / 12 % 2 && y / 90 % 2 ? 8 : -8;
+			hazy.At(x, y) = Rgb(middle + bar, middle + bar, middle + bar);
+		}
+		auto settings = off;
+		settings.isLight = isLight;
+		settings.isAntialiased = isLight;
+		const auto before = stage.Run(hazy, settings);
+		settings.clarity = 0.6f;
+		const auto after = stage.Run(hazy, settings);
+		const auto range = [](const Image& image, int from) { int low = 255, high = 0; for (int x = from; x < from + 48; ++x) { low = std::min(low, image.Channel(x, 135, 8)); high = std::max(high, image.Channel(x, 135, 8)); } return high - low; };
+		const auto mean = [](const Image& image) { double sum = 0; for (const auto pixel : image.pixels) sum += pixel >> 8 & 0xFF; return sum / static_cast<double>(image.pixels.size()); };
+		std::printf("        clarity in %s quality: dark bars %d -> %d, bright ones %d -> %d, mean %.1f -> %.1f\n", isLight ? "light" : "full",
+			range(before, 200), range(after, 200), range(before, 700), range(after, 700), mean(before), mean(after));
+		Check(range(after, 200) > range(before, 200) && range(after, 700) >= range(before, 700), "bars in the haze stand out more");
+		Check(std::abs(mean(after) - mean(before)) < 2.0, "the picture stays as bright");
+		const auto even = stage.Run(Image(512, 512, Rgb(90, 90, 90)), settings);
+		Check(std::abs(even.Channel(256, 256, 8) - 90) <= 1 && std::abs(even.Channel(3, 3, 8) - 90) <= 1, "an even picture stays as it is");
+	}
+
+	for (const bool isLight : { false, true }) TestCalm(stage, off, isLight, argc > 1 && !isLight ? argv[1] : nullptr);
+
 	// The defaults of the dvars in PostFx.cpp
 	PostFxPass::Settings usual{};
 	usual.bloom = 0.2f;
 	usual.sharpen = 0.5f;
 	usual.contrast = 0.15f;
+	usual.clarity = 0.6f;
 	usual.saturation = 0.1f;
 	usual.splitTone = 0.5f;
 	usual.grain = 0.03f;
@@ -414,6 +554,30 @@ int main(int argc, char** argv)
 			for (int y = pixel(0.0f, -0.25f).y; y < depthHeight; ++y) for (int x = 40; x < 300; x += 3) darkest = std::min({ darkest, shaded.Channel(x, y, 8), touched.Channel(x, y, 8) });
 			std::printf("        darkest spot of the open floor: %d\n", darkest);
 			Check(darkest >= 107, "the open floor has no stripes");
+		}
+
+		{
+			Image painted(depthWidth, depthHeight, Rgb(110, 110, 110));
+			for (int y = 0; y < depthHeight; ++y) for (int x = 0; x < depthWidth; ++x)
+			{
+				const float d = depthAt(((x + 0.5f) / depthWidth * 2 - 1) * tangentX, (1 - (y + 0.5f) / depthHeight * 2) * tangentY);
+				painted.At(x, y) = d == 12.0f ? Rgb(200, 0, 200) : d == 250.0f ? Rgb(200, 20, 20) : d == wall ? Rgb(20, 160, 20) : d == 0.0f ? Rgb(20, 20, 200) : Rgb(110, 110, 110);
+			}
+			settings = off;
+			settings.reflections = 1.0f;
+			const auto kept = stage.Run(painted, settings, nullptr, D3DMULTISAMPLE_NONE, view);
+			Check(stage.pass.Reflections() != nullptr && std::abs(at(kept, -0.5f, -0.4f) - 110) <= 1, "the picture itself stays as it is");
+			const auto mirrored = Read(stage.device, stage.pass.Reflections());
+			const auto seen = [&](float x, float y, int shift) { const auto p = pixel(x, y); return mirrored.Channel(p.x / 2, p.y / 2, shift); };
+			std::printf("        floor before the box %d %d %d (%d), before the wall %d %d %d (%d), wall (%d), gun (%d)\n", seen(0, -0.27f, 16), seen(0, -0.27f, 8), seen(0, -0.27f, 0), seen(0, -0.27f, 24),
+				seen(-0.5f, -0.22f, 16), seen(-0.5f, -0.22f, 8), seen(-0.5f, -0.22f, 0), seen(-0.5f, -0.22f, 24), seen(-0.5f, 0.08f, 24), seen(0.6f, -0.4f, 24));
+			Check(seen(0, -0.27f, 24) > 180 && seen(0, -0.27f, 16) > 130 && seen(0, -0.27f, 8) < 50, "the floor before the box mirrors the box");
+			Check(seen(-0.5f, -0.22f, 24) > 180 && seen(-0.5f, -0.22f, 8) > 100 && seen(-0.5f, -0.22f, 16) < 50, "the floor before the wall mirrors the wall");
+			Check(seen(-0.5f, 0.08f, 24) == 0 && seen(0.6f, -0.4f, 24) == 0 && seen(0.0f, 0.4f, 24) == 0, "walls, the gun and the sky mirror nothing");
+			if (argc > 1 && !isLight) mirrored.Save(std::string(argv[1]) + "\\mirror.bmp");
+			settings.reflections = 0.0f;
+			stage.Run(painted, settings, nullptr, D3DMULTISAMPLE_NONE, view);
+			Check(stage.pass.Reflections() == nullptr, "nothing is handed on without them");
 		}
 
 		settings = off;
@@ -523,15 +687,15 @@ int main(int argc, char** argv)
 		}
 		const float corners[] = { -1, 1, 0, 0, 0, 1, 1, 0, 1, 0, -1, -1, 0, 0, 1, 1, -1, 0, 1, 1 };
 		int wrong = 0, wrongSlot = -1;
-		for (int round = 0; round < 6; ++round) for (DWORD slot = 0; slot < 7; ++slot)
+		for (int round = 0; round < 6; ++round) for (DWORD slot = 0; slot < 8; ++slot)
 		{
 			// A shadow map one frame, another texture in the next, as the sun's and the normal maps are
 			device->SetRenderTarget(0, target);
-			for (DWORD i = 0; i < 7; ++i) device->SetTexture(i, round % 2 ? static_cast<IDirect3DBaseTexture9*>(shadow) : textures[(i + round) % 4]);
+			for (DWORD i = 0; i < 8; ++i) device->SetTexture(i, round % 2 ? static_cast<IDirect3DBaseTexture9*>(shadow) : textures[(i + round) % 4]);
 			usual.isLight = round % 3 == 0;
 			device->BeginScene();
 			stage.pass.Draw(device, usual, nullptr, round);
-			for (DWORD i = 0; i < 7; ++i) device->SetTexture(i, textures[(i + round + 1) % 4]);
+			for (DWORD i = 0; i < 8; ++i) device->SetTexture(i, textures[(i + round + 1) % 4]);
 			stage.pass.Draw(device, usual, nullptr, round);
 			// ps_2_0: dcl t0.xy, dcl_2d s<slot>, texld r0, t0, s<slot>, mov oC0, r0
 			const DWORD code[] = { 0xFFFF0200, 0x0200001F, 0x80000000, 0xB0030000, 0x0200001F, 0x90000000, 0xA00F0800 | slot,
@@ -557,9 +721,9 @@ int main(int argc, char** argv)
 			copy->UnlockRect();
 			if (seen != colors[(slot + round + 1) % 4]) { ++wrong; wrongSlot = static_cast<int>(slot); }
 		}
-		std::printf("        wrong textures after the pass: %d of 42 (slot %d)\n", wrong, wrongSlot);
+		std::printf("        wrong textures after the pass: %d of 48 (slot %d)\n", wrong, wrongSlot);
 		Check(wrong == 0, "the game's textures are bound again, for the driver too");
-		for (DWORD i = 0; i < 7; ++i) device->SetTexture(i, nullptr);
+		for (DWORD i = 0; i < 8; ++i) device->SetTexture(i, nullptr);
 		IDirect3DSurface9* back = nullptr;
 		device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back);
 		device->SetRenderTarget(0, back);
@@ -585,6 +749,9 @@ int main(int argc, char** argv)
 		view.tangentY = tangentY;
 		view.sunVisibility = 1.0f;
 		view.depth = DepthTexture(stage.device, [](float, float y) { return y < 0 ? std::min(60.0f / -y, 900.0f) : 900.0f; });
+		SetPrevious(view, 1.0f);
+		usual.isCalm = true;
+		usual.reflections = 1.0f;
 		stage.Run(full, usual, nullptr, D3DMULTISAMPLE_NONE, view);
 		IDirect3DQuery9 *disjoint = nullptr, *frequency = nullptr, *start = nullptr, *end = nullptr;
 		IDirect3DSurface9* back = nullptr;
@@ -597,6 +764,14 @@ int main(int argc, char** argv)
 		struct Load { const char* name; PostFxPass::Settings settings; };
 		std::vector<Load> loads{ { "everything", usual }, { "everything in light quality", usual } };
 		loads.back().settings.isLight = true;
+		loads.back().settings.reflections = 0.0f;
+		loads.push_back({ "everything but calmer picture and floors", usual });
+		loads.back().settings.isCalm = false;
+		loads.back().settings.reflections = 0.0f;
+		loads.push_back({ "calmer picture alone", off });
+		loads.back().settings.isCalm = true;
+		loads.push_back({ "reflecting floors alone", off });
+		loads.back().settings.reflections = 1.0f;
 		loads.push_back({ "without the depth effects", usual });
 		loads.back().settings.occlusion = loads.back().settings.contact = loads.back().settings.shafts = loads.back().settings.fog = 0.0f;
 		loads.push_back({ "occlusion alone", off });

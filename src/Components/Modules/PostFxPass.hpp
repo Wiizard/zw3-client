@@ -24,12 +24,18 @@ namespace Components
 			float bloomThreshold = 0.7f;
 			float sharpen = 0.0f;
 			float contrast = 0.0f;
+			// Contrast between a place and what is around it
+			float clarity = 0.0f;
 			float saturation = 0.0f;
 			float splitTone = 0.0f;
 			float grain = 0.0f;
 			float vignette = 0.0f;
 			float lut = 0.0f;
 			// These need the depth of the scene
+			// Several frames put together, needs the last camera as well
+			bool isCalm = false;
+			// What level floors mirror, for the engine's shaders of the next frame
+			float reflections = 0.0f;
 			float occlusion = 0.0f;
 			float contact = 0.0f;
 			float occlusionRadius = 40.0f;
@@ -54,6 +60,9 @@ namespace Components
 			float sunColor[3] = { 1.0f, 1.0f, 1.0f };
 			// 0 when the sun is behind the camera
 			float sunVisibility = 0.0f;
+			// Right, up, forward and one of a place to x, y and w on the last picture
+			float previous[3][4] = {};
+			bool hasPrevious = false;
 		};
 
 		PostFxPass() = default;
@@ -116,6 +125,10 @@ namespace Components
 			Drop(this->shafts);
 			Drop(this->shaftBlur);
 			Drop(this->haze);
+			Drop(this->history[0]);
+			Drop(this->history[1]);
+			Drop(this->mirror);
+			Drop(this->mirrorBlur);
 
 			for (unsigned int i = 0; i < maxLevels; ++i)
 			{
@@ -136,7 +149,19 @@ namespace Components
 			this->owner = nullptr;
 			this->levels = 0;
 			this->hasFailed = false;
+			this->hasHistory = false;
+			this->hasReflections = false;
 		}
+
+		// The next frame starts anew
+		void Forget()
+		{
+			this->hasHistory = false;
+			this->hasReflections = false;
+		}
+
+		// What the last frame's floors mirrored, null when it did not look for it
+		[[nodiscard]] IDirect3DTexture9* Reflections() const { return this->hasReflections ? this->mirrorBlur.texture : nullptr; }
 
 		[[nodiscard]] bool HasFailed() const { return this->hasFailed; }
 
@@ -146,6 +171,10 @@ namespace Components
 			OCCLUSION,
 			OCCLUSION_LIGHT,
 			OCCLUSION_BLUR,
+			TEMPORAL,
+			TEMPORAL_LIGHT,
+			MIRROR,
+			MIRROR_BLUR,
 			SUN_MASK,
 			SUN_BLUR,
 			ATMOSPHERE,
@@ -165,7 +194,10 @@ namespace Components
 		static constexpr DWORD shaftSampler = 4;
 		static constexpr DWORD hazeSampler = 5;
 		static constexpr DWORD glowSampler = 6;
-		static constexpr DWORD samplerCount = 7;
+		static constexpr DWORD historySampler = 7;
+		static constexpr DWORD samplerCount = 8;
+		// Where the engine's shaders read the reflections
+		static constexpr DWORD reflectionSampler = 14;
 		static constexpr unsigned int minLevelSize = 8;
 		// How much of the wider glow each level adds to the one below
 		static constexpr float bloomSpread = 0.75f;
@@ -195,6 +227,7 @@ namespace Components
 		D3DSURFACE_DESC targetDesc{};
 		Target scene, smooth, edges, weights;
 		Target lit, occlusion, occlusionBlur, shafts, shaftBlur, haze;
+		Target history[2], mirror, mirrorBlur;
 		Target down[maxLevels];
 		Target up[maxLevels];
 		unsigned int levels = 0;
@@ -204,6 +237,9 @@ namespace Components
 		IDirect3DVolumeTexture9* lutTexture = nullptr;
 		std::shared_ptr<const PostFxLut> lutSource;
 		bool hasFailed = false;
+		bool hasHistory = false;
+		bool hasReflections = false;
+		unsigned int newest = 0;
 
 		template <typename T>
 		static void Drop(T*& object)
@@ -273,6 +309,10 @@ namespace Components
 				PostFxShaders::occlusion,
 				PostFxShaders::occlusionLight,
 				PostFxShaders::occlusionBlur,
+				PostFxShaders::temporal,
+				PostFxShaders::temporalLight,
+				PostFxShaders::mirror,
+				PostFxShaders::mirrorBlur,
 				PostFxShaders::sunMask,
 				PostFxShaders::sunBlur,
 				PostFxShaders::atmosphere,
@@ -389,6 +429,8 @@ namespace Components
 			d->SetRenderState(D3DRS_MULTISAMPLEMASK, 0xFFFFFFFF);
 			d->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA);
 
+			d->SetTexture(reflectionSampler, nullptr);
+
 			for (DWORD sampler = 0; sampler < samplerCount; ++sampler)
 			{
 				d->SetSamplerState(sampler, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
@@ -446,6 +488,72 @@ namespace Components
 			this->DrawQuad(shader, target.surface, target.width, target.height, source, second);
 		}
 
+		// What every pass needs that reads the depth
+		void SetView(const View& view)
+		{
+			const float control[4] = { view.tangentX, view.tangentY, gunDistance, skyDistance };
+			const float upward[4] = { view.up[0], view.up[1], view.up[2], std::max(view.eyeHeight, 0.0f) };
+			this->owner->SetPixelShaderConstantF(5, control, 1);
+			this->owner->SetPixelShaderConstantF(7, upward, 1);
+			this->owner->SetPixelShaderConstantF(11, &view.previous[0][0], 3);
+			this->owner->SetTexture(depthSampler, view.depth);
+		}
+
+		// Finer than the picture, or the last steps of a slow blend would get lost
+		bool PrepareHistory()
+		{
+			constexpr D3DFORMAT format = D3DFMT_A2R10G10B10;
+
+			for (auto& target : this->history)
+			{
+				if (!target.surface && !Create(this->owner, target, this->targetDesc.Width, this->targetDesc.Height, format))
+				{
+					Drop(target);
+					return false;
+				}
+			}
+
+			return true;
+		}
+
+		bool PrepareMirror()
+		{
+			const unsigned int width = std::max(this->targetDesc.Width / 2, 1u), height = std::max(this->targetDesc.Height / 2, 1u);
+
+			for (auto* const target : { &this->mirror, &this->mirrorBlur })
+			{
+				if (!target->surface && !Create(this->owner, *target, width, height, D3DFMT_A8R8G8B8))
+				{
+					Drop(*target);
+					return false;
+				}
+			}
+
+			return true;
+		}
+
+		const Target& DrawTemporal(const Settings& settings, const View& view)
+		{
+			auto* const d = this->owner;
+			const Target& last = this->history[this->newest];
+			this->newest ^= 1;
+			const Target& next = this->history[this->newest];
+
+			if (this->hasHistory && view.hasPrevious)
+			{
+				d->SetTexture(historySampler, last.texture);
+				this->DrawQuad(settings.isLight ? TEMPORAL_LIGHT : TEMPORAL, next, this->scene);
+				d->SetTexture(historySampler, nullptr);
+			}
+			else
+			{
+				d->StretchRect(this->scene.surface, nullptr, next.surface, nullptr, D3DTEXF_NONE);
+			}
+
+			this->hasHistory = true;
+			return next;
+		}
+
 		// The levels add up to the glow of a large bright area. One less must not dim it
 		[[nodiscard]] float BloomScale(const Settings& settings) const
 		{
@@ -486,9 +594,29 @@ namespace Components
 			return wider->texture;
 		}
 
+		// The colours around each place, for the fog and the clarity
+		void DrawHaze(const Target& image)
+		{
+			// Straight to a quarter of the size, with the reads twice as far apart so that none of the picture is missed
+			const unsigned int last = std::min(hazeLevel, this->levels - 1);
+			const unsigned int first = std::min(1u, last);
+			Target source = image;
+			source.width >>= first;
+			source.height >>= first;
+			this->DrawQuad(BLOOM_DOWN, this->down[first], source);
+
+			for (unsigned int i = first + 1; i <= last; ++i)
+			{
+				this->DrawQuad(BLOOM_DOWN, this->down[i], this->down[i - 1]);
+			}
+
+			this->DrawQuad(BLOOM_DOWN, this->haze, this->down[last]);
+			this->owner->SetTexture(hazeSampler, this->haze.texture);
+		}
+
 		// Occlusion, light shafts and ground fog. The pass that adds them to the picture finds them bound afterwards, with every strength
 		// at 0 when there is nothing to add. False in that case.
-		bool PrepareAtmosphere(const Settings& settings, const View& view)
+		bool PrepareAtmosphere(const Settings& settings, const View& view, const Target& image)
 		{
 			const bool hasShafts = settings.shafts > 0.0f && view.sunVisibility > 0.0f;
 			const bool hasFog = settings.fog > 0.0f && this->levels > 0;
@@ -522,7 +650,7 @@ namespace Components
 				const float across[4] = { 1.0f / static_cast<float>(this->occlusion.width), 0.0f, 0.0f, 0.0f };
 				const float along[4] = { 0.0f, 1.0f / static_cast<float>(this->occlusion.height), 0.0f, 0.0f };
 
-				this->DrawQuad(settings.isLight ? OCCLUSION_LIGHT : OCCLUSION, this->occlusion, this->scene);
+				this->DrawQuad(settings.isLight ? OCCLUSION_LIGHT : OCCLUSION, this->occlusion, image);
 				d->SetPixelShaderConstantF(1, across, 1);
 				this->DrawQuad(OCCLUSION_BLUR, this->occlusionBlur, this->occlusion);
 				d->SetPixelShaderConstantF(1, along, 1);
@@ -534,45 +662,57 @@ namespace Components
 				const float close[4] = { 0.12f, 0.0f, 0.0f, 0.0f };
 				const float wide[4] = { 0.85f, 0.0f, 0.0f, 0.0f };
 
-				this->DrawQuad(SUN_MASK, this->shafts, this->scene);
+				this->DrawQuad(SUN_MASK, this->shafts, image);
 				d->SetPixelShaderConstantF(1, close, 1);
 				this->DrawQuad(SUN_BLUR, this->shaftBlur, this->shafts);
 				d->SetPixelShaderConstantF(1, wide, 1);
 				this->DrawQuad(SUN_BLUR, this->shafts, this->shaftBlur);
 			}
 
-			if (hasFog)
-			{
-				// Straight to a quarter of the size, nobody sees a missed texel in a colour this blurred
-				const unsigned int last = std::min(hazeLevel, this->levels - 1);
-				const unsigned int first = std::min(1u, last);
-				this->DrawQuad(BLOOM_DOWN, this->down[first], this->scene);
-
-				for (unsigned int i = first + 1; i <= last; ++i)
-				{
-					this->DrawQuad(BLOOM_DOWN, this->down[i], this->down[i - 1]);
-				}
-
-				this->DrawQuad(BLOOM_DOWN, this->haze, this->down[last]);
-			}
-
 			d->SetTexture(shaftSampler, hasShafts ? this->shafts.texture : nullptr);
-			d->SetTexture(hazeSampler, hasFog ? this->haze.texture : nullptr);
 			return true;
 		}
 
 		void DrawChain(IDirect3DDevice9* device, IDirect3DSurface9* target, const D3DSURFACE_DESC& desc, const Settings& settings, const View& view, unsigned int frame)
 		{
 			this->SetStates();
+			this->SetView(view);
 
 			const Target* image = &this->scene;
-			const bool hasAtmosphere = this->PrepareAtmosphere(settings, view);
+
+			if (settings.isCalm && view.depth && this->PrepareHistory())
+			{
+				image = &this->DrawTemporal(settings, view);
+			}
+			else
+			{
+				this->hasHistory = false;
+			}
+
+			this->hasReflections = settings.reflections > 0.0f && view.depth && this->PrepareMirror();
+
+			if (this->hasReflections)
+			{
+				const float strength[4] = { settings.reflections, 0.0f, 0.0f, 0.0f };
+				this->DrawQuad(MIRROR, this->mirror, *image);
+				device->SetPixelShaderConstantF(1, strength, 1);
+				this->DrawQuad(MIRROR_BLUR, this->mirrorBlur, this->mirror);
+			}
+
+			const float clarity = this->levels > 0 ? settings.clarity : 0.0f;
+
+			if (clarity > 0.0f || (settings.fog > 0.0f && view.depth && this->levels > 0))
+			{
+				this->DrawHaze(*image);
+			}
+
+			const bool hasAtmosphere = this->PrepareAtmosphere(settings, view, *image);
 			const bool isOnePass = settings.isLight && settings.isAntialiased;
 			IDirect3DTexture9* const occlusionTexture = hasAtmosphere && (settings.occlusion > 0.0f || settings.contact > 0.0f) ? this->occlusion.texture : nullptr;
 
 			if (hasAtmosphere && !isOnePass)
 			{
-				this->DrawQuad(ATMOSPHERE, this->lit, this->scene, occlusionTexture);
+				this->DrawQuad(ATMOSPHERE, this->lit, *image, occlusionTexture);
 				image = &this->lit;
 			}
 
@@ -596,7 +736,7 @@ namespace Components
 			{
 				{ settings.contrast, settings.saturation, settings.splitTone, settings.sharpen },
 				{ settings.grain, settings.vignette, static_cast<float>(frame % 64), bloom ? settings.bloom * this->BloomScale(settings) : 0.0f },
-				{ (lutSize - 1.0f) / lutSize, 0.5f / lutSize, this->lutTexture ? settings.lut : 0.0f, 0.0f },
+				{ (lutSize - 1.0f) / lutSize, 0.5f / lutSize, this->lutTexture ? settings.lut : 0.0f, clarity },
 			};
 
 			device->SetPixelShaderConstantF(2, &constants[0][0], 3);
@@ -606,6 +746,8 @@ namespace Components
 
 			if (isOnePass)
 			{
+				const float calm[4] = { image == &this->scene ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0f };
+				device->SetPixelShaderConstantF(14, calm, 1);
 				device->SetTexture(glowSampler, bloom);
 				this->DrawQuad(COMPOSITE_LIGHT, target, desc.Width, desc.Height, *image, occlusionTexture);
 			}

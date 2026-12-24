@@ -324,6 +324,9 @@
     <ClInclude Include="..\src\Components\Modules\ReflectionProbe.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererMaterials.hpp" />
     <ClInclude Include="..\src\Components\Modules\SurfaceDetail.hpp" />
+    <ClInclude Include="..\src\Components\Modules\FloorReflection.hpp" />
+    <ClInclude Include="..\src\Components\Modules\RendererCamera.hpp" />
+    <ClInclude Include="..\src\Components\Modules\SoftEffects.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererPicmip.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererReflections.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererSceneDepth.hpp" />

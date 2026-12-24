@@ -642,6 +642,15 @@
     <ClInclude Include="..\src\Components\Modules\SurfaceDetail.hpp">
       <Filter>Components\Modules</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\FloorReflection.hpp">
+      <Filter>Components\Modules</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\RendererCamera.hpp">
+      <Filter>Components\Modules</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\SoftEffects.hpp">
+      <Filter>Components\Modules</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\Components\Modules\RendererPicmip.hpp">
       <Filter>Components\Modules</Filter>
     </ClInclude>

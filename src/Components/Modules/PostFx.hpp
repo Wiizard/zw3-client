@@ -13,6 +13,9 @@ namespace Components
 	public:
 		PostFx();
 
+		static bool IsCalmWanted();
+		static bool AreReflectionsWanted();
+
 	private:
 		static Dvar::Var r_postFx;
 		static Dvar::Var r_postFx_antialiasing;
@@ -20,6 +23,9 @@ namespace Components
 		static Dvar::Var r_postFx_bloomThreshold;
 		static Dvar::Var r_postFx_sharpen;
 		static Dvar::Var r_postFx_contrast;
+		static Dvar::Var r_postFx_clarity;
+		static Dvar::Var r_postFx_calm;
+		static Dvar::Var r_postFx_reflections;
 		static Dvar::Var r_postFx_saturation;
 		static Dvar::Var r_postFx_splitTone;
 		static Dvar::Var r_postFx_grain;

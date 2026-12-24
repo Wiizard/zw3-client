@@ -35,7 +35,7 @@ namespace Components::ModelMaterial
 		enum Opcode : std::uint32_t
 		{
 			Mov = 1, Add = 2, Mad = 4, Mul = 5, Rcp = 6, Rsq = 7, Dp3 = 8, Min = 10, Max = 11, Exp = 14,
-			Nrm = 36, Dcl = 31, Tex = 66, Def = 81, Dsx = 91, Dsy = 92, TexLdl = 95, Comment = 0xFFFE, End = 0xFFFF,
+			Abs = 35, Nrm = 36, Dcl = 31, Tex = 66, Def = 81, Dsx = 91, Dsy = 92, TexLdl = 95, Comment = 0xFFFE, End = 0xFFFF,
 		};
 
 		enum RegisterType : std::uint32_t { Temp = 0, Input = 1, Constant = 2, Sampler = 10 };
@@ -47,7 +47,7 @@ namespace Components::ModelMaterial
 		constexpr std::uint32_t absolute = 11u << 24;
 		constexpr std::uint32_t modifiers = 15u << 24;
 		constexpr std::uint32_t maskXYZ = 7, maskW = 8;
-		constexpr std::uint32_t swizzleXYZW = 0xE4;
+		constexpr std::uint32_t swizzleXYZW = 0xE4, swizzleXYYY = 0x54;
 
 		constexpr std::uint32_t Type(std::uint32_t token) { return (token >> 28 & 7) | (token >> 8 & 0x18); }
 		constexpr std::uint32_t Number(std::uint32_t token) { return token & 0x7FF; }
@@ -89,6 +89,7 @@ namespace Components::ModelMaterial
 			std::bitset<224> constants;
 			std::uint32_t reflections = none, modelLighting = none, lookupScale = none;
 			std::uint32_t colour = none, lightmap = none;
+			std::uint32_t sceneDepth = none, feather = none;
 			bool hasFlow = false;
 
 			std::uint32_t Operand(const Instruction& i, std::size_t index) const { return tokens[i.at + 1 + index]; }
@@ -126,6 +127,8 @@ namespace Components::ModelMaterial
 					else if (name == "modelLightingSampler") modelLighting = place[1];
 					else if (name == "lightingLookupScale") lookupScale = place[1];
 					else if (name == "colorMapSampler") colour = place[1];
+					else if (name == "floatZSampler") sceneDepth = place[1];
+					else if (name == "featherParms") feather = place[1];
 					else if (name.starts_with("lightmapSampler")) lightmap = place[1];
 					for (std::size_t n = place[1]; place[0] == 2 && n < constants.size() && n < std::size_t(place[1]) + place[2]; ++n) constants.set(n);
 				}

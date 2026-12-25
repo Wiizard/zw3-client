@@ -288,6 +288,7 @@
     <ClInclude Include="..\src\Components\Modules\IPCPipe.hpp" />
     <ClInclude Include="..\src\Components\Modules\Leaderboard.hpp" />
     <ClInclude Include="..\src\Components\Modules\Lean.hpp" />
+    <ClInclude Include="..\src\Components\Modules\TopDown.hpp" />
     <ClInclude Include="..\src\Components\Modules\LobbyAudio.hpp" />
     <ClInclude Include="..\src\Components\Modules\LobbyScene.hpp" />
     <ClInclude Include="..\src\Components\Modules\LobbyCombat.hpp" />
@@ -817,6 +818,7 @@
     <ClCompile Include="..\src\Components\Modules\IPCPipe.cpp" />
     <ClCompile Include="..\src\Components\Modules\Leaderboard.cpp" />
     <ClCompile Include="..\src\Components\Modules\Lean.cpp" />
+    <ClCompile Include="..\src\Components\Modules\TopDown.cpp" />
     <ClCompile Include="..\src\Components\Modules\LobbyAudio.cpp" />
     <ClCompile Include="..\src\Components\Modules\LobbyScene.cpp" />
     <ClCompile Include="..\src\Components\Modules\Localization.cpp" />

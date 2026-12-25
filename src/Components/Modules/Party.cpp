@@ -175,10 +175,10 @@ namespace Components
 
 	static Dvar::Var party_host;
 
-	static const char* zombieModeNames[] = { "Normal", "Classic", "Hardcore", nullptr };
+	static const char* zombieModeNames[] = { "Normal", "Classic", "Hardcore", "Dead Ops Arcade", nullptr };
 	static const char* partyPrivacyNames[] = { "Open", "Invite-Only", "Closed", nullptr };
 
-	constexpr int zombieModeCount = 3;
+	constexpr int zombieModeCount = 4;
 
 	struct HostSetting
 	{
@@ -202,7 +202,7 @@ namespace Components
 		{ "ui_showdamage", "zw3_pref_ui_showdamage", 1, 1, "Saved damage visibility preference", "SaveShowDamageSetting" },
 		{ "ui_perklocations", "zw3_pref_ui_perklocations", 0, 1, "Saved perk location preference", "SavePerkLocationsSetting" },
 		{ "thirdPerson", "zw3_pref_thirdPerson", 0, 1, "Saved third-person preference", "SaveThirdPersonSetting" },
-		{ "zombiemode", "zw3_pref_zombiemode", 0, 2, "Saved zombie mode preference", nullptr },
+		{ "zombiemode", "zw3_pref_zombiemode", 0, zombieModeCount - 1, "Saved zombie mode preference", nullptr },
 		{ "addBots", "zw3_pref_addBots", 0, 3, "Saved bot count preference", nullptr },
 		{ "partyPrivacy", "zw3_pref_partyPrivacy", 0, 2, "Saved party privacy preference", "SavePartyPrivacySetting" },
 	};

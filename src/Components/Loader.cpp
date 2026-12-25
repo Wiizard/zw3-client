@@ -93,6 +93,7 @@
 #include "Modules/StructuredData.hpp"
 #include "Modules/Theatre.hpp"
 #include "Modules/Toast.hpp"
+#include "Modules/TopDown.hpp"
 #include "Modules/Leaderboard.hpp"
 #include "Modules/UPnP.hpp"
 #include "Modules/ZW3Changelog.hpp"
@@ -213,6 +214,7 @@ namespace Components
 		Register(new EntityHealthbar());
 		Register(new DamageFeedback());
 		Register(new Lean());
+		Register(new TopDown());
 		Register(new HudParallax());
 		Register(new UiScaling());
 		Register(new Materials());

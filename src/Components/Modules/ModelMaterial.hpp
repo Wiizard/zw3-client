@@ -89,7 +89,8 @@ namespace Components::ModelMaterial
 			std::uint32_t temps = 0; // A bit for each one in use
 			std::bitset<224> constants;
 			std::uint32_t reflections = none, modelLighting = none, lookupScale = none;
-			std::uint32_t colour = none, lightmap = none;
+			std::uint32_t colour = none, gloss = none, lightmap = none, bakedLight = none; // The second has the light of the lamps and where it comes from
+			std::uint32_t packedLight = none, exposure = none, reflectionScale = none; // Converted maps have their light in a layout of their own
 			std::uint32_t sceneDepth = none, feather = none;
 			bool hasFlow = false;
 
@@ -128,9 +129,19 @@ namespace Components::ModelMaterial
 					else if (name == "modelLightingSampler") modelLighting = place[1];
 					else if (name == "lightingLookupScale") lookupScale = place[1];
 					else if (name == "colorMapSampler") colour = place[1];
+					else if (name == "specularMapSampler") gloss = place[1];
 					else if (name == "floatZSampler") sceneDepth = place[1];
 					else if (name == "featherParms") feather = place[1];
 					else if (name.starts_with("lightmapSampler")) lightmap = place[1];
+					if (name == "lightmapSamplerSecondary") bakedLight = place[1];
+
+					// The shaders of converted maps
+					if (name == "reflectionProbe") reflections = place[1];
+					else if (name == "colorMap") colour = place[1];
+					else if (name == "specularMap") gloss = place[1];
+					else if (name == "packedLightmap") lightmap = packedLight = place[1];
+					else if (name == "sourceExposure") exposure = place[1];
+					else if (name == "envMapParms") reflectionScale = place[1];
 					for (std::size_t n = place[1]; place[0] == 2 && n < constants.size() && n < std::size_t(place[1]) + place[2]; ++n) constants.set(n);
 				}
 			}
@@ -205,6 +216,81 @@ namespace Components::ModelMaterial
 				return none;
 			}
 		};
+
+		// The highlight is 2 ^ (exponent * (cosine - 1)), with exponent = 2 ^ (gloss * 9.4) + 7
+		// The addition sometimes does a second
+		// sum in its other components, and some materials have more highlights of the same exponent.
+		struct Highlights
+		{
+			std::vector<std::size_t> at;
+			std::size_t exponent = none;
+			std::uint32_t exponentMask = 0;
+		};
+
+		inline Highlights FindHighlights(const Shader& shader)
+		{
+			Highlights found;
+			const auto& all = shader.instructions;
+
+			for (std::size_t n = 1; n < all.size(); ++n)
+			{
+				const auto written = shader.Operand(all[n], 0);
+
+				if (all[n].opcode == Exp && written & saturate && (shader.Operand(all[n], 1) & modifiers) == 0)
+				{
+					found.at.push_back(n);
+				}
+				else if (all[n].opcode == Add && all[n - 1].opcode == Exp && !(shader.Operand(all[n - 1], 0) & saturate) && found.at.empty()
+					&& Is(shader.Operand(all[n - 1], 0), Temp, Number(written)) && Mask(shader.Operand(all[n - 1], 0)) & Mask(written)
+					&& (Is(shader.Operand(all[n], 1), Temp, Number(written)) || Is(shader.Operand(all[n], 2), Temp, Number(written))))
+				{
+					found.exponent = n;
+					found.exponentMask = Mask(shader.Operand(all[n - 1], 0));
+				}
+			}
+
+			return found;
+		}
+
+		// Half of how far the normal turns from pixel to pixel, into a.x
+		inline void EmitTurn(Tokens& code, std::uint32_t normal, std::uint32_t a, std::uint32_t b, std::uint32_t c0)
+		{
+			const auto aAt = Number(a), bAt = Number(b);
+			Emit(code, Dsx, { To(aAt, maskXYZ), From(normal) });
+			Emit(code, Dsy, { To(bAt, maskXYZ), From(normal) });
+			Emit(code, Dp3, { To(aAt, 1), From(a), From(a) });
+			Emit(code, Dp3, { To(bAt, 1), From(b), From(b) });
+			Emit(code, Add, { To(aAt, 1), Only(a, 0), Only(b, 0) });
+			Emit(code, Min, { To(aAt, 1), Only(a, 0), Only(c0, 2) });
+			Emit(code, Mul, { To(aAt, 1), Only(a, 0), Only(c0, 1) });
+		}
+
+		// The new highlight in place of the old one, with half the turn of the normal in a.x.
+		// Constants: c0 = { ln 2, 0.5, the largest turn, 1 }, c1 = { 1 / reference, dimmest, brightest, - }
+		inline void EmitHighlight(Tokens& code, std::uint32_t into, std::uint32_t distance, std::uint32_t exponent, std::uint32_t a, std::uint32_t c0, std::uint32_t c1)
+		{
+			enum : std::uint32_t { X, Y, Z, W };
+			const auto aAt = Number(a);
+			Emit(code, Mad, { To(aAt, 2), exponent, Only(a, X), Only(c0, W) });
+			Emit(code, Rcp, { To(aAt, 2), Only(a, Y) });
+
+			// 1 / (1 + distance)^2 has the energy of e^-distance
+			Emit(code, Mul, { To(aAt, 4), distance | negate, Only(c0, X) });
+			Emit(code, Mad, { To(aAt, 4), Only(a, Z), Only(a, Y), Only(c0, W) });
+			Emit(code, Max, { To(aAt, 4), Only(a, Z), Only(c0, W) });
+			Emit(code, Rcp, { To(aAt, 4), Only(a, Z) });
+			Emit(code, Mul, { To(aAt, 4), Only(a, Z), Only(a, Z) });
+
+			// The brightness goes with the root of the exponent. In full it would follow it, but
+			// the images were painted for highlights that do not change at all.
+			Emit(code, Mul, { To(aAt, 1), exponent, Only(a, Y) });
+			Emit(code, Mul, { To(aAt, 1), Only(a, X), Only(c1, X) });
+			Emit(code, Rsq, { To(aAt, 8), Only(a, X) });
+			Emit(code, Mul, { To(aAt, 1), Only(a, X), Only(a, W) });
+			Emit(code, Max, { To(aAt, 1), Only(a, X), Only(c1, Y) });
+			Emit(code, Min, { To(aAt, 1), Only(a, X), Only(c1, Z) });
+			Emit(code, Mul, { into & ~saturate, Only(a, Z), Only(a, X) });
+		}
 	}
 
 	// How many tokens a shader has, zero when it does not end
@@ -274,30 +360,7 @@ namespace Components::ModelMaterial
 			return {};
 		}
 
-		// The highlight is 2 ^ (exponent * (cosine - 1)), with exponent = 2 ^ (gloss * 9.4) + 7
-		// The addition sometimes does a second
-		// sum in its other components, and some materials have more highlights of the same exponent.
-		std::vector<std::size_t> highlights;
-		std::size_t exponent = none;
-		std::uint32_t exponentMask = 0;
-
-		for (std::size_t n = 1; n < all.size(); ++n)
-		{
-			const auto written = shader.Operand(all[n], 0);
-
-			if (all[n].opcode == Exp && written & saturate && (shader.Operand(all[n], 1) & modifiers) == 0)
-			{
-				highlights.push_back(n);
-			}
-			else if (all[n].opcode == Add && all[n - 1].opcode == Exp && !(shader.Operand(all[n - 1], 0) & saturate) && highlights.empty()
-				&& Is(shader.Operand(all[n - 1], 0), Temp, Number(written)) && Mask(shader.Operand(all[n - 1], 0)) & Mask(written)
-				&& (Is(shader.Operand(all[n], 1), Temp, Number(written)) || Is(shader.Operand(all[n], 2), Temp, Number(written))))
-			{
-				exponent = n;
-				exponentMask = Mask(shader.Operand(all[n - 1], 0));
-			}
-		}
-
+		const auto [highlights, exponent, exponentMask] = FindHighlights(shader);
 		const bool hasHighlight = !highlights.empty() && exponent != none && normalised < highlights.front();
 		const auto takeTemp = [&shader]
 		{
@@ -316,7 +379,7 @@ namespace Components::ModelMaterial
 		};
 		const auto c0At = takeConstant(), c1At = takeConstant(), c2At = takeConstant(), c3At = takeConstant();
 		const auto c0 = Register(Constant, c0At), c1 = Register(Constant, c1At), c2 = Register(Constant, c2At), c3 = Register(Constant, c3At);
-		enum : std::uint32_t { X, Y, Z, W };
+		enum : std::uint32_t { X, W = 3 };
 
 		Result result;
 		result.hasHighlight = hasHighlight;
@@ -338,33 +401,8 @@ namespace Components::ModelMaterial
 
 			if (hasHighlight && std::ranges::find(highlights, n) != highlights.end())
 			{
-				// How far the normal turns from pixel to pixel
-				Emit(code, Dsx, { To(aAt, maskXYZ), From(kept) });
-				Emit(code, Dsy, { To(bAt, maskXYZ), From(kept) });
-				Emit(code, Dp3, { To(aAt, 1), From(a), From(a) });
-				Emit(code, Dp3, { To(bAt, 1), From(b), From(b) });
-				Emit(code, Add, { To(aAt, 1), Only(a, X), Only(b, X) });
-				Emit(code, Min, { To(aAt, 1), Only(a, X), Only(c0, Z) });
-				Emit(code, Mul, { To(aAt, 1), Only(a, X), Only(c0, Y) });
-				Emit(code, Mad, { To(aAt, 2), Only(kept, W), Only(a, X), Only(c0, W) });
-				Emit(code, Rcp, { To(aAt, 2), Only(a, Y) });
-
-				// 1 / (1 + distance)^2 has the energy of e^-distance
-				Emit(code, Mul, { To(aAt, 4), from[2] | negate, Only(c0, X) });
-				Emit(code, Mad, { To(aAt, 4), Only(a, Z), Only(a, Y), Only(c0, W) });
-				Emit(code, Max, { To(aAt, 4), Only(a, Z), Only(c0, W) });
-				Emit(code, Rcp, { To(aAt, 4), Only(a, Z) });
-				Emit(code, Mul, { To(aAt, 4), Only(a, Z), Only(a, Z) });
-
-				// The brightness goes with the root of the exponent. In full it would follow it, but
-				// the images were painted for highlights that do not change at all.
-				Emit(code, Mul, { To(aAt, 1), Only(kept, W), Only(a, Y) });
-				Emit(code, Mul, { To(aAt, 1), Only(a, X), Only(c1, X) });
-				Emit(code, Rsq, { To(aAt, 8), Only(a, X) });
-				Emit(code, Mul, { To(aAt, 1), Only(a, X), Only(a, W) });
-				Emit(code, Max, { To(aAt, 1), Only(a, X), Only(c1, Y) });
-				Emit(code, Min, { To(aAt, 1), Only(a, X), Only(c1, Z) });
-				Emit(code, Mul, { from[1] & ~saturate, Only(a, Z), Only(a, X) });
+				EmitTurn(code, kept, a, b, c0);
+				EmitHighlight(code, from[1], from[2], Only(kept, W), a, c0, c1);
 				continue;
 			}
 

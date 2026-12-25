@@ -37,6 +37,12 @@ namespace Components::FloorReflection
 			return {};
 		}
 
+		// Some of the converted maps read it for more than the mirror, and in other units
+		for (std::size_t n = load + 1; n < all.size(); ++n)
+		{
+			if (all[n].opcode == TexLdl && Is(shader.Operand(all[n], 2), Sampler, shader.reflections)) return {};
+		}
+
 		// The sixth coordinate is the place in the world, seen from the eye
 		std::uint32_t place = none;
 

@@ -8,6 +8,7 @@
 #include "RendererUpgrades.hpp"
 #include "SoftEffects.hpp"
 #include "SurfaceDetail.hpp"
+#include "WallMaterial.hpp"
 
 // Keeps an improved copy next to every shader that lights a model or a wall or draws an effect, and draws with the one asked for
 namespace Components::RendererMaterials
@@ -32,9 +33,10 @@ namespace Components::RendererMaterials
 	class Pair final : public IDirect3DPixelShader9
 	{
 	public:
-		// Takes over the references. The third is for a floor that reflects and may be missing.
-		Pair(IDirect3DPixelShader9* original_, IDirect3DPixelShader9* improved_, IDirect3DPixelShader9* reflecting_, Kind kind_, bool readsGrain_)
-			: kind(kind_), readsGrain(readsGrain_), original(original_), improved(improved_), reflecting(reflecting_)
+		// Takes over the references. The third is for a floor that reflects, the fourth for a shiny wall
+		// that keeps the highlights of the engine. Both may be missing.
+		Pair(IDirect3DPixelShader9* original_, IDirect3DPixelShader9* improved_, IDirect3DPixelShader9* reflecting_, IDirect3DPixelShader9* grainOnly_, Kind kind_, bool readsGrain_)
+			: kind(kind_), readsGrain(readsGrain_), original(original_), improved(improved_), reflecting(reflecting_), grainOnly(grainOnly_)
 		{
 			const std::unique_lock lock(mutex);
 			pairs.insert(this);
@@ -82,6 +84,8 @@ namespace Components::RendererMaterials
 
 		IDirect3DPixelShader9* GetReflecting() const { return reflecting; }
 
+		IDirect3DPixelShader9* GetGrainOnly() const { return grainOnly; }
+
 		const Kind kind;
 		const bool readsGrain;
 
@@ -93,6 +97,7 @@ namespace Components::RendererMaterials
 				pairs.erase(this);
 			}
 
+			if (grainOnly) grainOnly->Release();
 			if (reflecting) reflecting->Release();
 			improved->Release();
 			original->Release();
@@ -102,6 +107,7 @@ namespace Components::RendererMaterials
 		IDirect3DPixelShader9* original;
 		IDirect3DPixelShader9* improved;
 		IDirect3DPixelShader9* reflecting;
+		IDirect3DPixelShader9* grainOnly;
 	};
 
 	// The engine's own calls into the device. Everything else, this client included, uses its own shaders.
@@ -166,17 +172,40 @@ namespace Components::RendererMaterials
 			readsGrain = false;
 		}
 
-		if (code && SUCCEEDED(device->CreatePixelShader(reinterpret_cast<const DWORD*>(code->data()), &improved)))
+		const auto create = [device](const ModelMaterial::Tokens& from)
 		{
-			IDirect3DPixelShader9* reflecting = nullptr;
-			const auto floor = kind == Kind::Wall ? FloorReflection::Improve(code->data(), code->size()) : std::nullopt;
+			IDirect3DPixelShader9* created = nullptr;
+			return SUCCEEDED(device->CreatePixelShader(reinterpret_cast<const DWORD*>(from.data()), &created)) ? created : nullptr;
+		};
 
-			if (floor && FAILED(device->CreatePixelShader(reinterpret_cast<const DWORD*>(floor->data()), &reflecting)))
+		if (code)
+		{
+			improved = create(*code);
+		}
+
+		if (improved)
+		{
+			IDirect3DPixelShader9 *reflecting = nullptr, *grainOnly = nullptr;
+
+			if (kind == Kind::Wall)
 			{
-				reflecting = nullptr;
+				const auto floor = FloorReflection::Improve(code->data(), code->size());
+
+				// The highlight of a lamp belongs to the still picture, so the mirror comes first
+				if (const auto shiny = WallMaterial::Improve(code->data(), code->size()))
+				{
+					if (auto* const withGloss = create(shiny->tokens))
+					{
+						grainOnly = std::exchange(improved, withGloss);
+						const auto mirror = floor ? WallMaterial::Improve(floor->data(), floor->size()) : std::nullopt;
+						if (mirror) reflecting = create(mirror->tokens);
+					}
+				}
+
+				if (floor && !grainOnly) reflecting = create(*floor);
 			}
 
-			*shader = new Pair(*shader, improved, reflecting, kind, readsGrain);
+			*shader = new Pair(*shader, improved, reflecting, grainOnly, kind, readsGrain);
 			++(kind == Kind::Wall ? walls : kind == Kind::Model ? models : effects);
 		}
 
@@ -294,11 +323,13 @@ namespace Components::RendererMaterials
 				const auto isWanted = [](const Dvar::Var& dvar) { return dvar.IsValid() && dvar.Get<bool>(); };
 				const bool hasGrain = isWanted(r_zw3SurfaceDetail);
 				const bool isEffect = pair->kind == Kind::Effect;
-				const bool isImproved = RendererUpgrades::IsOn() && (isEffect ? isWanted(r_zw3SoftEffects) : isGrainReady && (isWall ? hasGrain : isWanted(r_zw3Materials)));
+				const bool hasGloss = isWanted(r_zw3Materials) && (!isWall || pair->GetGrainOnly());
+				const bool isImproved = RendererUpgrades::IsOn() && (isEffect ? isWanted(r_zw3SoftEffects) : isGrainReady && (hasGloss || (isWall && hasGrain)));
+				const bool isGrainOnly = isWall && !hasGloss && pair->GetGrainOnly();
 
-				if (isImproved && isWall && floorReflections && pair->GetReflecting())
+				if (isImproved && isWall && !isGrainOnly && floorReflections && pair->GetReflecting())
 				{
-					device->SetTexture(SurfaceDetail::unit, grain);
+					device->SetTexture(SurfaceDetail::unit, hasGrain ? grain : noGrain);
 					device->SetTexture(FloorReflection::unit, floorReflections);
 					return device->SetPixelShader(pair->GetReflecting());
 				}
@@ -309,7 +340,7 @@ namespace Components::RendererMaterials
 					device->SetTexture(SurfaceDetail::unit, hasGrain ? grain : noGrain);
 				}
 
-				shader = pair->Get(isImproved);
+				shader = isImproved && isGrainOnly ? pair->GetGrainOnly() : pair->Get(isImproved);
 			}
 		}
 
@@ -359,7 +390,7 @@ namespace Components::RendererMaterials
 
 	inline void Register()
 	{
-		r_zw3Materials = Dvar::Register("r_zw3Materials", true, Game::DVAR_ARCHIVE, "Highlights and reflections of models by how rough they are and by the light around them");
+		r_zw3Materials = Dvar::Register("r_zw3Materials", true, Game::DVAR_ARCHIVE, "Highlights and reflections of models, walls and floors by how rough they are and by the light around them");
 		r_zw3SurfaceDetail = Dvar::Register("r_zw3SurfaceDetail", true, Game::DVAR_ARCHIVE, "A fine grain on walls, floors and models up close");
 		r_zw3SoftEffects = Dvar::Register("r_zw3SoftEffects", true, Game::DVAR_ARCHIVE, "Smoke, fog and fire fade out more softly where they meet a surface");
 	}

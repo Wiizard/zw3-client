@@ -17,6 +17,10 @@ namespace Components::ViewModelFxSetup
 	constexpr std::uintptr_t CG_WeaponFlash_PlayBoltedEffectCall = 0x1400C0333;
 	constexpr std::uintptr_t CG_PlayBoltedEffect = 0x1400AF2C0;
 	constexpr std::uintptr_t FX_StopBoltedEffect = 0x14015B460;
+	constexpr std::uintptr_t CG_DObjCalcPose_DoControllersCall = 0x1400E12D0;
+	constexpr std::uintptr_t CG_DoControllers = 0x1400E1840;
+	constexpr std::uintptr_t DObjSetControlTagAngles = 0x1402AFAB0;
+	constexpr std::uintptr_t cgArray = 0x1404769A0;
 	constexpr int rightHandDObjHandle = 0x800;
 	constexpr int leftHandDObjHandle = 0x801;
 
@@ -41,7 +45,40 @@ namespace Components::ViewModelFxSetup
 
 	static std::array<std::vector<GunEffect>, 2> gunEffects;
 
+	// BO2's Paralyzer has a number on three wheels beside the sight and coils that glow blue when it
+	// is cold and red when it is hot. Its engine turns the wheels ("tag_control_dial_1" for the
+	// hundreds, "_2" and "_3") and colours the glow with the heat of the weapon. IW4 weapons have no
+	// heat, so the shots left in the clip are the number and the shots gone are the heat here. Any
+	// gun with these bones and with the two glow colours in its materials gets it.
+	constexpr std::size_t dialCount = 3;
+	constexpr std::array<const char*, dialCount> dialTags = { "tag_control_dial_1", "tag_control_dial_2", "tag_control_dial_3" };
+	constexpr unsigned char noBone = 0xFE;
+	constexpr float dialDegreesPerSecond = 360.0f;
+	// The hashes of the material constants "t6EmScale" (the glow as it is drawn) and "t6EmHot".
+	constexpr unsigned int glowHash = 0xB8F5EE72;
+	constexpr unsigned int hotGlowHash = 0x73D39EB9;
+
+	struct GlowMaterial
+	{
+		float* glow;
+		const float* hot;
+		std::array<float, 3> cold;
+	};
+
+	struct GunDials
+	{
+		const Game::DObj* dobj;
+		std::array<unsigned char, dialCount> bones;
+		std::array<float, dialCount> degrees;
+		std::vector<GlowMaterial> glows;
+		float heat;
+		int time;
+	};
+
+	static GunDials gunDials;
+
 	static Utils::Hook leftGunHook;
+	static Utils::Hook controllersHook;
 	static Utils::Hook leftFlashHook;
 
 	// An akimbo weapon has one gun model and one muzzle flash for both hands. An asset with the same
@@ -70,6 +107,151 @@ namespace Components::ViewModelFxSetup
 		reinterpret_cast<void(*)(int, const Game::FxEffectDef*, int, int)>(Utils::Hook::Rebase(FX_StopBoltedEffect))(0, effect.fx, rightHandDObjHandle + hand, effect.boneIndex);
 	}
 
+	static float* FindMaterialConstant(const Game::Material* material, const unsigned int hash)
+	{
+		for (unsigned int i = 0; i < material->constantCount; ++i)
+		{
+			if (material->constantTable[i].nameHash == hash)
+			{
+				return material->constantTable[i].literal;
+			}
+		}
+
+		return nullptr;
+	}
+
+	// The next gun must not start with the glow the last one ended with, and the materials belong to
+	// the fastfile: they go back to how they were loaded.
+	static void ReleaseGunDials()
+	{
+		for (const auto& glow : gunDials.glows)
+		{
+			std::copy(glow.cold.begin(), glow.cold.end(), glow.glow);
+		}
+
+		gunDials = {};
+	}
+
+	static void FindGunDials(const Game::DObj* dobj, const Game::XModel* gun)
+	{
+		if (!dobj || !gun)
+		{
+			return;
+		}
+
+		gunDials.bones.fill(noBone);
+
+		for (std::size_t i = 0; i < dialCount; ++i)
+		{
+			const unsigned int tagName = Game::SL_FindLowercaseString(dialTags[i]);
+
+			if (!tagName || !Game::DObjGetBoneIndex(dobj, tagName, &gunDials.bones[i]))
+			{
+				gunDials.bones[i] = noBone;
+			}
+		}
+
+		for (unsigned int i = 0; gun->materialHandles && i < gun->numsurfs; ++i)
+		{
+			const auto* const material = gun->materialHandles[i];
+			float* const glow = material ? FindMaterialConstant(material, glowHash) : nullptr;
+			const float* const hot = glow ? FindMaterialConstant(material, hotGlowHash) : nullptr;
+
+			if (hot && std::ranges::none_of(gunDials.glows, [&](const GlowMaterial& known) { return known.glow == glow; }))
+			{
+				gunDials.glows.push_back({ glow, hot, { glow[0], glow[1], glow[2] } });
+			}
+		}
+
+		if (gunDials.bones[dialCount - 1] != noBone || !gunDials.glows.empty())
+		{
+			gunDials.dobj = dobj;
+		}
+	}
+
+	// The shots in the clip of the gun in the player's hands and how many fit in, false without a gun.
+	static bool GetClip(const Game::playerState_s& ps, int& ammo, int& size)
+	{
+		const auto* const weapon = ps.weapCommon.weapon ? Game::BG_GetWeaponCompleteDef(ps.weapCommon.weapon) : nullptr;
+
+		if (!weapon || !weapon->weapDef || weapon->iClipSize <= 0)
+		{
+			return false;
+		}
+
+		ammo = 0;
+		size = weapon->iClipSize;
+
+		for (const auto& clip : ps.weapCommon.ammoInClip)
+		{
+			if (clip.clipIndex == weapon->weapDef->iClipIndex)
+			{
+				ammo = std::clamp(clip.ammoCount[0], 0, 999);
+				break;
+			}
+		}
+
+		return true;
+	}
+
+	static void UpdateGunDials(const Game::cg_s& cg)
+	{
+		const float seconds = static_cast<float>(cg.time - gunDials.time) / 1000.0f;
+		int ammo = 0;
+		int size = 1;
+
+		if (cg.time == gunDials.time || !GetClip(cg.predictedPlayerState, ammo, size))
+		{
+			return;
+		}
+
+		// The first number of a gun is there at once.
+		const bool isNew = !gunDials.time || seconds < 0.0f || seconds > 1.0f;
+		gunDials.time = cg.time;
+
+		for (std::size_t i = 0, power = 100; i < dialCount; ++i, power /= 10)
+		{
+			const float wanted = static_cast<float>(ammo / static_cast<int>(power) % 10) * 36.0f;
+			// the short way, from 9 to 0 too
+			const float way = std::remainder(wanted - gunDials.degrees[i], 360.0f);
+			const float step = isNew ? 360.0f : dialDegreesPerSecond * seconds;
+			gunDials.degrees[i] += std::clamp(way, -step, step);
+		}
+
+		const float heat = 1.0f - std::clamp(static_cast<float>(ammo) / static_cast<float>(size), 0.0f, 1.0f);
+		gunDials.heat += isNew ? heat - gunDials.heat : (heat - gunDials.heat) * std::min(seconds * 4.0f, 1.0f);
+
+		for (const auto& glow : gunDials.glows)
+		{
+			for (std::size_t channel = 0; channel < glow.cold.size(); ++channel)
+			{
+				glow.glow[channel] = std::lerp(glow.cold[channel], glow.hot[channel], gunDials.heat);
+			}
+		}
+	}
+
+	// Runs while a skeleton is posed, once a frame for each of them.
+	static void DoControllers_Stub(void* pose, const Game::DObj* dobj, int* partBits)
+	{
+		if (dobj == gunDials.dobj && dobj && dobj == Game::Com_GetClientDObj(rightHandDObjHandle, 0))
+		{
+			UpdateGunDials(*reinterpret_cast<const Game::cg_s*>(Utils::Hook::Rebase(cgArray)));
+
+			const float offset[3] = {};
+
+			for (std::size_t i = 0; i < dialCount; ++i)
+			{
+				if (gunDials.bones[i] != noBone)
+				{
+					const float angles[3] = { -gunDials.degrees[i], 0.0f, 0.0f };
+					reinterpret_cast<void(*)(const Game::DObj*, int*, unsigned int, const float*, const float*)>(Utils::Hook::Rebase(DObjSetControlTagAngles))(dobj, partBits, gunDials.bones[i], offset, angles);
+				}
+			}
+		}
+
+		reinterpret_cast<void(*)(void*, const Game::DObj*, int*)>(Utils::Hook::Rebase(CG_DoControllers))(pose, dobj, partBits);
+	}
+
 	static void* CreateViewmodelDObj_Stub(ViewmodelPart* parts, unsigned short partCount, void* tree, int handle, int localClientNum)
 	{
 		if (handle == rightHandDObjHandle || handle == leftHandDObjHandle)
@@ -82,6 +264,11 @@ namespace Components::ViewModelFxSetup
 			}
 
 			gunEffects[hand].clear();
+
+			if (hand == 0)
+			{
+				ReleaseGunDials();
+			}
 		}
 
 		// The first part is the hands, the second one the gun.
@@ -90,7 +277,14 @@ namespace Components::ViewModelFxSetup
 			parts[1].model = FindLeftHandAsset(Game::ASSET_TYPE_XMODEL, parts[1].model, parts[1].model->name);
 		}
 
-		return reinterpret_cast<void*(*)(ViewmodelPart*, unsigned short, void*, int, int)>(Utils::Hook::Rebase(Com_ClientDObjCreate))(parts, partCount, tree, handle, localClientNum);
+		void* const dobj = reinterpret_cast<void*(*)(ViewmodelPart*, unsigned short, void*, int, int)>(Utils::Hook::Rebase(Com_ClientDObjCreate))(parts, partCount, tree, handle, localClientNum);
+
+		if (handle == rightHandDObjHandle && partCount > 1)
+		{
+			FindGunDials(static_cast<const Game::DObj*>(dobj), parts[1].model);
+		}
+
+		return dobj;
 	}
 
 	static void PlayViewmodelFlash_Stub(int localClientNum, const Game::FxEffectDef* fx, int handle, unsigned int boneName)
@@ -123,6 +317,16 @@ namespace Components::ViewModelFxSetup
 		else
 		{
 			leftFlashHook.Quick();
+		}
+
+		if (!Utils::Hook::BranchesTo(CG_DObjCalcPose_DoControllersCall, CG_DoControllers, HOOK_CALL)
+			|| !controllersHook.Initialize(CG_DObjCalcPose_DoControllersCall, reinterpret_cast<void*>(DoControllers_Stub), HOOK_CALL)->Install()->IsInstalled())
+		{
+			Logger::Error("viewmodel: could not hook the controllers, the number on a gun stands still\n");
+		}
+		else
+		{
+			controllersHook.Quick();
 		}
 	}
 
@@ -333,6 +537,9 @@ namespace Components::ViewModelFxSetup
 			{
 				effects.clear();
 			}
+
+			// the materials may be gone with their fastfile
+			gunDials = {};
 		});
 	}
 }

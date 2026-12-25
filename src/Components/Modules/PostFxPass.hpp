@@ -112,6 +112,54 @@ namespace Components
 			return isDrawn;
 		}
 
+		// Darkens corners and the ground under things in the current render target. For the moment between the solid
+		// world and its smoke: done later, the shade of what stands behind the smoke would lie on top of it. False when
+		// nothing was drawn, Draw has to do it then.
+		bool Shade(IDirect3DDevice9* device, Settings settings, const View& view)
+		{
+			IDirect3DSurface9* target = nullptr;
+
+			if (!device || !view.depth || !(settings.occlusion > 0.0f || settings.contact > 0.0f) || FAILED(device->GetRenderTarget(0, &target)) || !target)
+			{
+				return false;
+			}
+
+			D3DSURFACE_DESC desc{};
+			target->GetDesc(&desc);
+
+			bool isDrawn = false;
+
+			// Draw decides for which target everything here is made. Another one belongs to something else than the scene.
+			if (this->IsReady(device, desc) && SUCCEEDED(this->state->Capture()))
+			{
+				IDirect3DSurface9* depth = nullptr;
+				device->GetDepthStencilSurface(&depth);
+
+				if (SUCCEEDED(device->StretchRect(target, nullptr, this->scene.surface, nullptr, D3DTEXF_NONE)))
+				{
+					settings.shafts = 0.0f;
+					settings.fog = 0.0f;
+
+					device->SetDepthStencilSurface(nullptr);
+					this->SetStates();
+					this->SetView(view);
+					this->PrepareAtmosphere(settings, view, this->scene);
+					// The scene's alpha is not ours to change
+					device->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
+					this->DrawQuad(settings.isLight ? ATMOSPHERE_LIGHT : ATMOSPHERE, target, desc.Width, desc.Height, this->scene, this->occlusion.texture);
+					isDrawn = true;
+				}
+
+				device->SetRenderTarget(0, target);
+				device->SetDepthStencilSurface(depth);
+				Drop(depth);
+				this->state->Apply();
+			}
+
+			target->Release();
+			return isDrawn;
+		}
+
 		// The device drops everything here when it is reset
 		void Release()
 		{
@@ -294,9 +342,19 @@ namespace Components
 			return true;
 		}
 
+		[[nodiscard]] bool IsMadeFor(const IDirect3DDevice9* device, const D3DSURFACE_DESC& desc) const
+		{
+			return this->owner == device && this->targetDesc.Width == desc.Width && this->targetDesc.Height == desc.Height && this->targetDesc.Format == desc.Format;
+		}
+
+		[[nodiscard]] bool IsReady(const IDirect3DDevice9* device, const D3DSURFACE_DESC& desc) const
+		{
+			return this->IsMadeFor(device, desc) && !this->hasFailed;
+		}
+
 		bool Prepare(IDirect3DDevice9* device, const D3DSURFACE_DESC& desc)
 		{
-			if (this->owner == device && this->targetDesc.Width == desc.Width && this->targetDesc.Height == desc.Height && this->targetDesc.Format == desc.Format)
+			if (this->IsMadeFor(device, desc))
 			{
 				return !this->hasFailed;
 			}

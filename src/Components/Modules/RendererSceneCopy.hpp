@@ -35,6 +35,10 @@ namespace Components::RendererSceneCopy
 	// Only the thread that draws the frame touches it
 	inline bool isCopyOutdated = false;
 
+	// Runs before each list of effects, when all that is solid has been drawn
+	using Callback = void(*)();
+	inline Callback onEffects = nullptr;
+
 	inline unsigned int EffectSortKey(const std::uint16_t materialIndex)
 	{
 		const auto* const drawConsts = reinterpret_cast<const std::uint8_t*>(Utils::Hook::Rebase(drawConstsLea + 7)) + Utils::Hook::Get<std::int32_t>(drawConstsLea + 3);
@@ -83,6 +87,11 @@ namespace Components::RendererSceneCopy
 
 	inline bool DrawEffects(DrawContext* context, std::uint8_t* lists)
 	{
+		if (onEffects)
+		{
+			onEffects();
+		}
+
 		if (isCopyOutdated)
 		{
 			const auto* const surface = *reinterpret_cast<const std::uint16_t* const*>(lists + effectList);

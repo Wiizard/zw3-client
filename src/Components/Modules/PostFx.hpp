@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Dvar.hpp"
+#include "PostFxPass.hpp"
 
 namespace Components
 {
@@ -41,6 +42,8 @@ namespace Components
 		static void RegisterDvars();
 		static void LoadLut(const std::string& mapName);
 		static bool IsDepthWanted();
+		static PostFxPass::Settings ReadSettings();
+		static void ShadeBeforeEffects();
 		static void DrawBefore2D(const std::uint8_t* viewInfo);
 	};
 }

@@ -52,6 +52,7 @@ namespace Components::RendererCamera
 	// Only the thread that draws the frame touches these
 	inline Camera current, previous;
 	inline bool hasPrevious = false;
+	inline const std::uint8_t* openView = nullptr; // While the scene of the only view is being drawn
 	inline unsigned int shiftIndex = 0;
 	inline float shift[2] = {}; // In pixels
 
@@ -132,6 +133,7 @@ namespace Components::RendererCamera
 		previous = current;
 		current = {};
 		hasPrevious = false;
+		openView = nullptr;
 		shift[0] = shift[1] = 0.0f;
 
 		if (viewType != Remix::Iw4::viewTypeScene || RendererScenePass::ViewCount() != 1)
@@ -150,6 +152,7 @@ namespace Components::RendererCamera
 		float step = 0.0f;
 		for (std::size_t axis = 0; axis < 3; ++axis) step = std::max(step, std::fabs(current.origin[axis] - previous.origin[axis]));
 		hasPrevious = current.isKnown && previous.isKnown && step < farthestStep;
+		openView = current.isKnown ? viewInfo : nullptr;
 
 		if (current.isKnown && isShiftWanted())
 		{

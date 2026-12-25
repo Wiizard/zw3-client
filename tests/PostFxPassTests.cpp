@@ -68,6 +68,9 @@ namespace
 	{
 		IDirect3DDevice9* device;
 		PostFxPass pass;
+		// Like the game with effects in the picture: the shade first, then dense smoke over a part of it
+		bool isShadedFirst = false;
+		RECT smoke{};
 
 		Image Run(const Image& input, const PostFxPass::Settings& settings, const std::shared_ptr<const PostFxLut>& lut = nullptr, D3DMULTISAMPLE_TYPE samples = D3DMULTISAMPLE_NONE, const PostFxPass::View& view = {})
 		{
@@ -100,7 +103,10 @@ namespace
 			device->SetPixelShaderConstantF(2, constant, 1);
 
 			device->BeginScene();
-			const bool isDrawn = pass.Draw(device, settings, lut, 7, view);
+			auto left = settings;
+			if (this->isShadedFirst && pass.Shade(device, settings, view)) left.occlusion = left.contact = 0.0f;
+			if (this->smoke.right > 0) device->ColorFill(target, &this->smoke, Rgb(140, 140, 140));
+			const bool isDrawn = pass.Draw(device, left, lut, 7, view);
 			device->EndScene();
 			Check(isDrawn, "the chain draws");
 
@@ -324,6 +330,62 @@ namespace
 		view.depth->Release();
 	}
 
+	// A figure in front of a wall, half of it behind smoke that hides it. Its shade must not show on the smoke.
+	void TestSmoke(Stage& stage, const PostFxPass::Settings& off, bool isLight, bool isCalm)
+	{
+		PostFxPass::View view;
+		view.tangentX = tangentX;
+		view.tangentY = tangentY;
+		view.depth = DepthTexture(stage.device, [](float x, float y)
+		{
+			const float room = y < -0.15f ? 60.0f / -y : 400.0f;
+			return std::abs(x) < 0.12f && y > -0.3f && y < 0.25f ? std::min(room, 190.0f + std::abs(x) * 90.0f) : std::min(room, 215.0f);
+		});
+		auto settings = off;
+		settings.isLight = isLight;
+		settings.isCalm = isCalm;
+		settings.occlusion = settings.contact = 0.6f;
+		SetPrevious(view, 0.0f);
+
+		const Image plain(depthWidth, depthHeight, Rgb(140, 140, 140));
+		const auto run = [&](bool isShadedFirst, const RECT& smoke)
+		{
+			stage.pass.Forget();
+			stage.isShadedFirst = isShadedFirst;
+			stage.smoke = smoke;
+			auto output = stage.Run(plain, settings, nullptr, D3DMULTISAMPLE_NONE, view);
+			stage.isShadedFirst = false;
+			stage.smoke = {};
+			return output;
+		};
+
+		Check(!PostFxPass().Shade(stage.device, settings, view), "nothing is shaded before the first picture is known");
+
+		constexpr RECT smoke{ depthWidth / 2, 0, depthWidth, depthHeight };
+		const auto after = run(false, {}), before = run(true, {}), ghost = run(false, smoke), hidden = run(true, smoke);
+		int different = 0, darkest = 255, onSmoke = 0, onSmokeBefore = 0, open = 0;
+
+		for (int y = 0; y < depthHeight; ++y) for (int x = 0; x < depthWidth; ++x)
+		{
+			different = std::max(different, std::abs(after.Channel(x, y, 8) - before.Channel(x, y, 8)));
+			darkest = std::min(darkest, before.Channel(x, y, 8));
+			if (x >= depthWidth / 2 + 2)
+			{
+				onSmoke = std::max(onSmoke, std::abs(hidden.Channel(x, y, 8) - 140));
+				onSmokeBefore = std::max(onSmokeBefore, std::abs(ghost.Channel(x, y, 8) - 140));
+			}
+			else if (x < depthWidth / 2 - 2) open = std::max(open, std::abs(hidden.Channel(x, y, 8) - before.Channel(x, y, 8)));
+		}
+
+		std::printf("        a figure in smoke%s%s: shade down to %d of 140, on the smoke %d when drawn after it, %d before it; without smoke %d apart\n",
+			isLight ? ", light" : "", isCalm ? ", calm" : "", darkest, onSmokeBefore, onSmoke, different);
+		Check(darkest < 125 && onSmokeBefore > 15, "the figure has a shade that would show");
+		Check(onSmoke <= 1, "smoke hides the shade of what stands behind it");
+		Check(open <= 2, "beside the smoke the shade stays");
+		Check(different <= 2, "without smoke both ways look the same");
+		view.depth->Release();
+	}
+
 	// Two door leaves with a gap thinner than a pixel between them, and the wall behind it. Nothing moves, so nothing may flicker.
 	void TestDoorGap(Stage& stage, const PostFxPass::Settings& off, bool isLight, const char* folder)
 	{
@@ -541,6 +603,7 @@ int main(int argc, char** argv)
 
 	for (const bool isLight : { false, true }) TestCalm(stage, off, isLight, argc > 1 && !isLight ? argv[1] : nullptr);
 	for (const bool isLight : { false, true }) TestDoorGap(stage, off, isLight, argc > 1 && !isLight ? argv[1] : nullptr);
+	for (const bool isLight : { false, true }) for (const bool isCalm : { false, true }) TestSmoke(stage, off, isLight, isCalm);
 
 	// The defaults of the dvars in PostFx.cpp
 	PostFxPass::Settings usual{};

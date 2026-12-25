@@ -12,6 +12,7 @@
 #include "RendererDepthBias.hpp"
 #include "RendererMaterials.hpp"
 #include "RendererQuality.hpp"
+#include "RendererSceneCopy.hpp"
 #include "RendererSceneDepth.hpp"
 #include "RendererScenePass.hpp"
 #include "RendererShadowSampler.hpp"
@@ -48,6 +49,8 @@ namespace Components
 	static unsigned int frame = 0;
 	static bool isFrameProcessed = false;
 	static bool isFailureReported = false;
+	// Whether this frame's scene got its shade before the smoke
+	static bool isShaded = false;
 
 	// The ground the fog lies on follows the ground the player walks on, slowly enough for a jump or
 	// a flight of stairs not to pull it along
@@ -165,25 +168,35 @@ namespace Components
 		}
 	}
 
+	// The depth of the scene and what is needed to find places in it
+	static PostFxPass::View ReadLens(const std::uint8_t* viewInfo)
+	{
+		PostFxPass::View view;
+		const auto projection = ReadAt<std::array<float, 16>>(viewInfo, Remix::Iw4::viewParmsProjection);
+
+		if (projection[0] > 0.01f && projection[5] > 0.01f)
+		{
+			view.depth = RendererSceneDepth::Texture(viewInfo);
+			view.tangentX = 1.0f / projection[0];
+			view.tangentY = 1.0f / projection[5];
+		}
+
+		return view;
+	}
+
 	static PostFxPass::View ReadView(const std::uint8_t* viewInfo)
 	{
 		namespace Iw4 = Remix::Iw4;
 
-		PostFxPass::View view;
-		view.depth = RendererSceneDepth::Texture(viewInfo);
+		auto view = ReadLens(viewInfo);
 
-		const auto axes = ReadAt<std::array<float, 16>>(viewInfo, Iw4::viewParmsView);
-		const auto projection = ReadAt<std::array<float, 16>>(viewInfo, Iw4::viewParmsProjection);
-		const auto origin = ReadAt<std::array<float, 3>>(viewInfo, Iw4::viewParmsOrigin);
-
-		if (!(projection[0] > 0.01f) || !(projection[5] > 0.01f))
+		if (!view.depth)
 		{
-			view.depth = nullptr;
 			return view;
 		}
 
-		view.tangentX = 1.0f / projection[0];
-		view.tangentY = 1.0f / projection[5];
+		const auto axes = ReadAt<std::array<float, 16>>(viewInfo, Iw4::viewParmsView);
+		const auto origin = ReadAt<std::array<float, 3>>(viewInfo, Iw4::viewParmsOrigin);
 		std::copy_n(axes.data() + 8, 3, view.up);
 
 		const float ground = origin[2] - eyeAboveGround;
@@ -213,6 +226,8 @@ namespace Components
 	// Before the scene is drawn: hands the last frame's reflections to the shaders of the floors
 	static void BeginView()
 	{
+		isShaded = false;
+
 		IDirect3DDevice9* const device = *Game::dx_device;
 		auto* const reflections = RendererCamera::hasPrevious && PostFx::AreReflectionsWanted() ? pass.Reflections() : nullptr;
 
@@ -305,30 +320,9 @@ namespace Components
 		return RendererUpgrades::IsOn() && r_postFx.Get<bool>() && r_postFx_reflections.Get<float>() > 0.0f && !RendererQuality::IsLight();
 	}
 
-	void PostFx::DrawBefore2D(const std::uint8_t* viewInfo)
+	PostFxPass::Settings PostFx::ReadSettings()
 	{
-		const auto viewCount = RendererScenePass::ViewCount();
-
-		if (viewCount == 0 || !RendererUpgrades::IsOn() || !r_postFx.Get<bool>())
-		{
-			pass.Forget();
-			return;
-		}
-
-		// The pass covers the whole target, a second view in the frame must not grade it twice
-		if (viewCount > 1 && isFrameProcessed)
-		{
-			return;
-		}
-
-		IDirect3DDevice9* const device = *Game::dx_device;
-
-		if (!device || Renderer::IsDeviceRecoveryActive())
-		{
-			return;
-		}
-
-		const PostFxPass::Settings settings
+		return PostFxPass::Settings
 		{
 			.isAntialiased = r_postFx_antialiasing.Get<bool>(),
 			.isLight = RendererQuality::IsLight(),
@@ -351,6 +345,60 @@ namespace Components
 			.fog = r_postFx_fog.Get<float>(),
 			.fogHeight = r_postFx_fogHeight.Get<float>(),
 		};
+	}
+
+	// Before the first smoke, fog or fire of the frame
+	void PostFx::ShadeBeforeEffects()
+	{
+		// One try a frame. Without effects, or when it does not work out here, DrawBefore2D does it.
+		const auto* const viewInfo = std::exchange(RendererCamera::openView, nullptr);
+
+		if (!viewInfo || !RendererUpgrades::IsOn() || !r_postFx.Get<bool>() || Renderer::IsDeviceRecoveryActive())
+		{
+			return;
+		}
+
+		IDirect3DDevice9* const device = *Game::dx_device;
+		isShaded = pass.Shade(device, ReadSettings(), ReadLens(viewInfo));
+
+		if (isShaded)
+		{
+			RendererShadowSampler::Resync(device);
+		}
+	}
+
+	void PostFx::DrawBefore2D(const std::uint8_t* viewInfo)
+	{
+		RendererCamera::openView = nullptr;
+
+		const auto viewCount = RendererScenePass::ViewCount();
+
+		if (viewCount == 0 || !RendererUpgrades::IsOn() || !r_postFx.Get<bool>())
+		{
+			pass.Forget();
+			return;
+		}
+
+		// The pass covers the whole target, a second view in the frame must not grade it twice
+		if (viewCount > 1 && isFrameProcessed)
+		{
+			return;
+		}
+
+		IDirect3DDevice9* const device = *Game::dx_device;
+
+		if (!device || Renderer::IsDeviceRecoveryActive())
+		{
+			return;
+		}
+
+		auto settings = ReadSettings();
+
+		// Smoke and fog lie over the shade already
+		if (isShaded)
+		{
+			settings.occlusion = settings.contact = 0.0f;
+		}
 
 		const auto view = ReadView(viewInfo);
 
@@ -433,6 +481,8 @@ namespace Components
 		{
 			Logger::Error("postfx: the start of a view differs, no calmer picture and no reflecting floors\n");
 		}
+
+		RendererSceneCopy::onEffects = ShadeBeforeEffects;
 
 		Events::OnDvarInit([]
 		{

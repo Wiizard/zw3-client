@@ -50,6 +50,7 @@ namespace Components::GSC
 
 		static void Scr_LoadGameType_Stub();
 		static void Scr_StartupGameType_Stub();
+		static void ReportStringMemory();
 		static void GScr_LoadGameTypeScript_Stub();
 
 		static Game::BuiltinFunction Common_GetFunctionStub(const char** pName, int* type);

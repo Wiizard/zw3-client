@@ -139,6 +139,7 @@ namespace Components::GSC
 
 		reinterpret_cast<void(*)()>(startupGameTypeHook.GetOriginal())();
 		gameTypeInitialized = true;
+		ReportStringMemory();
 	}
 
 	void Script::LoadCustomScriptsFromFolder(const char* dir)
@@ -605,7 +606,7 @@ namespace Components::GSC
 		}
 	}
 
-	// 12 bytes as the engine has it, 16 once WidenStringNodes moved the nodes.
+	// 12 bytes as the engine has it, 64 once WidenStringNodes moved the nodes.
 	static std::size_t stringNodeSize = memoryNodeSize;
 
 	static unsigned int StringNodeCount(const int bytes)
@@ -613,12 +614,18 @@ namespace Components::GSC
 		return static_cast<unsigned int>((static_cast<std::size_t>(bytes) + stringNodeSize - 1) / stringNodeSize);
 	}
 
+	// How full the nodes are, and were at most since the last map's scripts were let go.
+	static unsigned int usedStringNodes = 0;
+	static unsigned int mostUsedStringNodes = 0;
+	static bool isStringMemoryLow = false;
+	constexpr unsigned int lowStringMemory = stringNodeCount / 10 * 9;
+
 	static unsigned int MT_AllocStringIndex(const int bytes, [[maybe_unused]] const int type)
 	{
 		if (bytes > 0 && bytes < 0x10000)
 		{
 			const unsigned int count = StringNodeCount(bytes);
-			std::scoped_lock lock(stringBitmapMutex);
+			std::unique_lock lock(stringBitmapMutex);
 			unsigned int index;
 			// Keep short strings packed at the bottom and long file reads near the top.
 			if (count <= maxSmallStringNodes)
@@ -641,9 +648,21 @@ namespace Components::GSC
 			if (index)
 			{
 				MarkStringNodes(index, count, false);
+				usedStringNodes += count;
+				mostUsedStringNodes = std::max(mostUsedStringNodes, usedStringNodes);
+
+				if (mostUsedStringNodes >= lowStringMemory && !isStringMemoryLow)
+				{
+					isStringMemoryLow = true;
+					lock.unlock();
+					Logger::Warning("script: over {} of the {} string nodes are in use, a map with more scripts will not load\n", lowStringMemory, stringNodeCount);
+				}
+
 				return index;
 			}
 		}
+
+		Logger::Error("script: no room for a string of {} bytes, {} of {} string nodes are in use\n", bytes, usedStringNodes, stringNodeCount);
 
 		// Com_Error formats its message using this same arena and would recurse if it is full.
 		reinterpret_cast<void(*)(const char*, ...)>(Utils::Hook::Rebase(Sys_Error))(
@@ -653,8 +672,10 @@ namespace Components::GSC
 
 	static void MT_FreeStringIndex(const unsigned int index, const int bytes)
 	{
+		const unsigned int count = StringNodeCount(bytes);
 		std::scoped_lock lock(stringBitmapMutex);
-		MarkStringNodes(index, StringNodeCount(bytes), true);
+		MarkStringNodes(index, count, true);
+		usedStringNodes -= std::min(usedStringNodes, count);
 		// A newly available run may start before the block that was freed.
 		for (unsigned int offset = 0; offset < maxSmallStringNodes; ++offset)
 		{
@@ -662,6 +683,22 @@ namespace Components::GSC
 			auto& hint = smallStringSearchHints[offset];
 			hint = std::min(hint, firstCandidate);
 		}
+	}
+
+	void Script::ReportStringMemory()
+	{
+		std::unique_lock lock(stringBitmapMutex);
+		const unsigned int used = usedStringNodes, most = mostUsedStringNodes;
+		lock.unlock();
+
+		Logger::Print("script: {} of {} string nodes in use, {} at most while the map loaded\n", used, stringNodeCount, most);
+	}
+
+	static void ForgetMostUsedStringNodes()
+	{
+		std::scoped_lock lock(stringBitmapMutex);
+		mostUsedStringNodes = usedStringNodes;
+		isStringMemoryLow = false;
 	}
 
 	static bool CompactScriptStrings()
@@ -691,13 +728,14 @@ namespace Components::GSC
 		return true;
 	}
 
-	// Script strings are 16-bit IDs of 12-byte nodes, and one map's scripts, its zones and the compiler's
-	// own names (freed once the scripts are linked) peaked at 62,800 of the 65,536 nodes: a map loaded
-	// after another went over. With 16-byte nodes most names fit one node instead of two, a fifth
-	// fewer nodes for the same strings. The engine converts an ID to its node only in the string
-	// functions, as "lea r, [id + id*2]; shl r, 2" next to a load of scrMemTreePub.mt_buffer: each becomes
-	// "lea r, [id + id]; shl r, 3". The nodes move to a buffer of 1 MiB, which MT_Init reads from the
-	// first bytes of the engine's own 768 KiB array instead of taking that array's address.
+	// Script strings are 16-bit IDs of 12-byte nodes, and a map's scripts, its zones and the compiler's own
+	// names (freed once the scripts are linked) need more than the 65,536 nodes when they are that small:
+	// Kino came to 33,000 strings, which filled even nodes of 16 bytes. In nodes of 64 bytes nearly every
+	// string takes one, so there is room for about as many as the string table has entries. The engine
+	// converts an ID to its node only in the string functions, as "lea r, [id + id*2]; shl r, 2" next to
+	// a load of scrMemTreePub.mt_buffer: each becomes "lea r, [id + id]; shl r, 5". The nodes move to a
+	// buffer of 4 MiB, which MT_Init reads from the first bytes of the engine's own 768 KiB array instead
+	// of taking that array's address.
 	struct StringOffsetSite
 	{
 		std::uintptr_t lea;
@@ -722,7 +760,8 @@ namespace Components::GSC
 	static const std::uint8_t mtInitBufferLea[] = { 0x48, 0x8D, 0x05, 0x25, 0x0C, 0xC1, 0x01 };
 	constexpr std::uintptr_t MT_NodeArray = 0x141E2F600;
 	constexpr std::uintptr_t scrMemTreePub_mt_buffer = 0x141E2F588;
-	constexpr std::size_t widenedStringNodeSize = 16;
+	constexpr std::size_t widenedStringNodeSize = 64;
+	constexpr std::uint8_t widenedStringNodeShift = static_cast<std::uint8_t>(std::countr_zero(widenedStringNodeSize));
 
 	// The ID of the node a string pointer is in: (ptr - mt_buffer - 4) / 12 as a multiply.
 	constexpr std::uintptr_t SL_StringIndexOfPointer_Divide = 0x140221637;
@@ -731,8 +770,8 @@ namespace Components::GSC
 		0x48, 0xB8, 0xAB, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x2A, 0x48, 0x83, 0xE9, 0x04, 0x48, 0xF7,
 		0xE9, 0x48, 0xD1, 0xFA, 0x48, 0x8B, 0xC2, 0x48, 0xC1, 0xE8, 0x3F, 0x48, 0x03, 0xC2, 0xC3,
 	};
-	// sub rcx, 4; shr rcx, 4; mov rax, rcx; ret
-	static const std::uint8_t stringIndexShift[] = { 0x48, 0x83, 0xE9, 0x04, 0x48, 0xC1, 0xE9, 0x04, 0x48, 0x8B, 0xC1, 0xC3 };
+	// sub rcx, 4; shr rcx, widenedStringNodeShift; mov rax, rcx; ret
+	static const std::uint8_t stringIndexShift[] = { 0x48, 0x83, 0xE9, 0x04, 0x48, 0xC1, 0xE9, widenedStringNodeShift, 0x48, 0x8B, 0xC1, 0xC3 };
 
 	// Whether a pointer is in the nodes: cmp rcx, 0xBFFFF, the last byte of the 768 KiB.
 	constexpr std::uintptr_t SL_IsInStringBuffer_Limit = 0x140221BA7;
@@ -773,7 +812,7 @@ namespace Components::GSC
 		void* const nodes = VirtualAlloc(nullptr, stringNodeCount * widenedStringNodeSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 		if (!nodes)
 		{
-			Logger::Warning("script: could not allocate the 16-byte string nodes, script strings stay in 12-byte nodes\n");
+			Logger::Warning("script: could not allocate the {}-byte string nodes, script strings stay in 12-byte nodes\n", widenedStringNodeSize);
 			return;
 		}
 
@@ -785,7 +824,7 @@ namespace Components::GSC
 		{
 			const std::uintptr_t sib = site.lea + site.leaLength - 1;
 			Utils::Hook::Set<std::uint8_t>(sib, *reinterpret_cast<const std::uint8_t*>(Utils::Hook::Rebase(sib)) & 0x3F);
-			Utils::Hook::Set<std::uint8_t>(site.shl + site.shlLength - 1, 3);
+			Utils::Hook::Set<std::uint8_t>(site.shl + site.shlLength - 1, widenedStringNodeShift - 1);
 		}
 
 		for (std::size_t i = 0; i != sizeof(stringIndexShift); ++i)
@@ -901,6 +940,7 @@ namespace Components::GSC
 		{
 			gameTypeInitialized = false;
 			Game::Dvar_SetFromStringByName("zw3_runtime_script_ready", "0");
+			ForgetMostUsedStringNodes();
 		});
 		if (Utils::Hook::MatchesBytes(Scr_BeginLoadScripts_HunkSize, programHunkSize, sizeof(programHunkSize)))
 		{

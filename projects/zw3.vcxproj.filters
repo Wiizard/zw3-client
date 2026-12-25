@@ -534,6 +534,9 @@
     <ClInclude Include="..\src\Components\Modules\Lean.hpp">
       <Filter>Components\Modules</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\TopDown.hpp">
+      <Filter>Components\Modules</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\Components\Modules\LobbyAudio.hpp">
       <Filter>Components\Modules</Filter>
     </ClInclude>
@@ -1744,6 +1747,9 @@
       <Filter>Components\Modules</Filter>
     </ClCompile>
     <ClCompile Include="..\src\Components\Modules\Lean.cpp">
+      <Filter>Components\Modules</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\Components\Modules\TopDown.cpp">
       <Filter>Components\Modules</Filter>
     </ClCompile>
     <ClCompile Include="..\src\Components\Modules\LobbyAudio.cpp">

@@ -738,7 +738,7 @@ namespace Components
 				for (unsigned int i = 0; i < list->count; ++i)
 				{
 					auto& flags = list->head[i].flags.intValue;
-					flags = SoundPolicy::MapAmbienceFlags(name, flags);
+					flags = SoundPolicy::AudibleNearbyFlags(name, SoundPolicy::MapAmbienceFlags(name, flags));
 				}
 			});
 

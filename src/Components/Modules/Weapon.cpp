@@ -2,6 +2,7 @@
 
 #include "Weapon.hpp"
 #include "WeaponFields.hpp"
+#include "Dedicated.hpp"
 #include "Events.hpp"
 #include "Flags.hpp"
 #include "Logger.hpp"
@@ -89,6 +90,14 @@ namespace Components
 
 	static Utils::Hook grabbedHooks[std::size(WeaponEntCanBeGrabbedCalls)];
 
+	// Where the client asks which weapon it draws in the player's hands: its models, their update,
+	// its animations and their notetracks.
+	constexpr std::uintptr_t BG_GetViewmodelWeaponIndex = 0x14009C870;
+	constexpr std::uintptr_t CG_ViewWeaponCalls[] = { 0x1400C78DB, 0x1400C7B85, 0x1400C8201, 0x1400C95FB };
+
+	static Utils::Hook viewWeaponHooks[std::size(CG_ViewWeaponCalls)];
+	static bool isMeleeWeaponShown = false;
+
 	// The converter writes a hold fire time into BO2's "Charge Shot" weapons. The engine itself only
 	// reads that time for grenades.
 	static bool IsChargeShotWeapon(const unsigned int weapon)
@@ -129,6 +138,79 @@ namespace Components
 		hand.weapAnim = (~hand.weapAnim & animToggleBit) | Game::WEAP_ANIM_HOLD_FIRE;
 	}
 
+	// BO2's melee weapons (Galvaknuckles, Bowie knife) are items without a slot of their own. A
+	// player who has one strikes with it instead of the knife of the gun in the hands.
+	static unsigned int FindMeleeWeapon(const Game::playerState_s* ps)
+	{
+		constexpr int meleeAnimIndex = 7;
+		const auto hasAnim = reinterpret_cast<int(*)(const Game::playerState_s*, unsigned int, int, int)>(Utils::Hook::Rebase(BG_WeaponHasAnim));
+		const unsigned int current = ps->weapCommon.weapon;
+
+		// A shield bashes with itself.
+		if (!current || Game::BG_GetWeaponDef(current)->weapType == Game::WEAPTYPE_RIOTSHIELD)
+		{
+			return 0;
+		}
+
+		for (const unsigned int weapon : ps->weaponsEquipped)
+		{
+			if (!weapon || weapon == current)
+			{
+				continue;
+			}
+
+			const auto* def = Game::BG_GetWeaponDef(weapon);
+
+			if (def && def->inventoryType == Game::WEAPINVENTORY_ITEM && def->weapClass == Game::WEAPCLASS_ITEM
+				&& def->iMeleeDamage > 0 && def->iMeleeTime > 0 && hasAnim(ps, weapon, meleeAnimIndex, Game::WEAPON_HAND_RIGHT))
+			{
+				return weapon;
+			}
+		}
+
+		return 0;
+	}
+
+	// The strike takes as long as the melee weapon needs, not as long as the gun's knife.
+	static void StartMeleeWeapon(Game::playerState_s* ps)
+	{
+		constexpr int animToggleBit = 0x200;
+		const unsigned int weapon = FindMeleeWeapon(ps);
+
+		if (!weapon)
+		{
+			return;
+		}
+
+		const auto* def = Game::BG_GetWeaponDef(weapon);
+		const bool isCharge = (ps->weapState[Game::WEAPON_HAND_RIGHT].weapAnim & ~animToggleBit) == Game::WEAP_ANIM_MELEE_CHARGE
+			&& def->meleeChargeTime > 0;
+
+		for (auto& hand : ps->weapState)
+		{
+			if (hand.weaponState == Game::WEAPON_MELEE_INIT)
+			{
+				hand.weaponTime = isCharge ? def->meleeChargeTime : def->iMeleeTime;
+				hand.weaponDelay = isCharge ? def->meleeChargeDelay : def->iMeleeDelay;
+			}
+		}
+	}
+
+	static unsigned int GetViewWeapon_Stub(const Game::playerState_s* ps)
+	{
+		const int state = ps->weapState[Game::WEAPON_HAND_RIGHT].weaponState;
+		const bool isStriking = state == Game::WEAPON_MELEE_INIT || state == Game::WEAPON_MELEE_FIRE;
+		const unsigned int meleeWeapon = isStriking ? FindMeleeWeapon(ps) : 0;
+
+		isMeleeWeaponShown = meleeWeapon != 0;
+		return meleeWeapon ? meleeWeapon : Game::BG_GetViewmodelWeaponIndex(ps);
+	}
+
+	bool Weapon::IsMeleeWeaponShown()
+	{
+		return isMeleeWeaponShown;
+	}
+
 	void Weapon::PM_Weapon_Stub(Game::pmove_s* pm, void* pml)
 	{
 		if (bg_disableDoubleTaps.IsValid() && bg_disableDoubleTaps.Get<bool>() && pm && pm->ps)
@@ -163,7 +245,14 @@ namespace Components
 			pm->cmd.buttons |= isReleased ? Game::CMD_BUTTON_ATTACK : 0;
 		}
 
+		const bool wasStriking = pm && pm->ps && pm->ps->weapState[Game::WEAPON_HAND_RIGHT].weaponState == Game::WEAPON_MELEE_INIT;
+
 		reinterpret_cast<void(*)(Game::pmove_s*, void*)>(Utils::Hook::Rebase(PM_Weapon))(pm, pml);
+
+		if (pm && pm->ps && !wasStriking && pm->ps->weapState[Game::WEAPON_HAND_RIGHT].weaponState == Game::WEAPON_MELEE_INIT)
+		{
+			StartMeleeWeapon(pm->ps);
+		}
 
 		if (isCharging)
 		{
@@ -1884,6 +1973,42 @@ namespace Components
 			}
 
 			Logger::Error("weapon: could not hook the giving of weapons, the single alternate weapon of an akimbo pair shows twice\n");
+		}
+
+		if (!Dedicated::IsEnabled())
+		{
+			bool isViewSeated = true;
+
+			for (const std::uintptr_t site : CG_ViewWeaponCalls)
+			{
+				isViewSeated = Utils::Hook::BranchesTo(site, BG_GetViewmodelWeaponIndex, HOOK_CALL) && isViewSeated;
+			}
+
+			if (isViewSeated)
+			{
+				for (std::size_t i = 0; i < std::size(CG_ViewWeaponCalls); ++i)
+				{
+					isViewSeated = viewWeaponHooks[i].Initialize(CG_ViewWeaponCalls[i], reinterpret_cast<void*>(GetViewWeapon_Stub), HOOK_CALL)
+						->Install()->IsInstalled() && isViewSeated;
+				}
+			}
+
+			for (auto& hook : viewWeaponHooks)
+			{
+				if (isViewSeated)
+				{
+					hook.Quick();
+				}
+				else
+				{
+					hook.Uninstall();
+				}
+			}
+
+			if (!isViewSeated)
+			{
+				Logger::Error("weapon: could not hook the drawing of the weapon, melee weapons strike unseen\n");
+			}
 		}
 
 		const bool isSelectExpected = Utils::Hook::BranchesTo(CG_SelectWeaponIndex_GetDefCall, BG_GetWeaponDef, HOOK_CALL)

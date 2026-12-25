@@ -14,6 +14,9 @@ namespace Components
 
 		static bool IsLimitRaised();
 
+		// Whether the hands show the melee weapon of a strike instead of the gun.
+		static bool IsMeleeWeaponShown();
+
 		static Game::WeaponFullDef* ParseWeaponFile(const char* name);
 
 	private:

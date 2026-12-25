@@ -4,7 +4,9 @@
 #include "Dedicated.hpp"
 #include "Events.hpp"
 #include "Logger.hpp"
+#include "Scheduler.hpp"
 #include "ServerCommands.hpp"
+#include "Weapon.hpp"
 #include "GSC/Script.hpp"
 
 namespace Components::ViewModelFxSetup
@@ -39,11 +41,23 @@ namespace Components::ViewModelFxSetup
 	{
 		const Game::FxEffectDef* fx;
 		unsigned char boneIndex;
+		unsigned int tagName;
 
 		bool operator==(const GunEffect&) const = default;
 	};
 
 	static std::array<std::vector<GunEffect>, 2> gunEffects;
+
+	// A melee weapon takes the gun's place for the length of a strike. The gun's looping effects
+	// wait here and start again when the same gun is back.
+	struct PausedEffects
+	{
+		const Game::XModel* gun;
+		std::vector<GunEffect> effects;
+	};
+
+	static std::array<PausedEffects, 2> pausedEffects;
+	static std::array<const Game::XModel*, 2> gunModels;
 
 	// BO2's Paralyzer has a number on three wheels beside the sight and coils that glow blue when it
 	// is cold and red when it is hot. Its engine turns the wheels ("tag_control_dial_1" for the
@@ -105,6 +119,38 @@ namespace Components::ViewModelFxSetup
 	static void StopGunEffect(const int hand, const GunEffect& effect)
 	{
 		reinterpret_cast<void(*)(int, const Game::FxEffectDef*, int, int)>(Utils::Hook::Rebase(FX_StopBoltedEffect))(0, effect.fx, rightHandDObjHandle + hand, effect.boneIndex);
+	}
+
+	static void ResumeGunEffects(const int hand)
+	{
+		const PausedEffects paused = std::exchange(pausedEffects[hand], {});
+
+		if (paused.effects.empty() || paused.gun != gunModels[hand])
+		{
+			return;
+		}
+
+		// The new DObj has its first pose in the next frame.
+		Scheduler::Once([paused, hand]
+		{
+			const Game::DObj* const dobj = Game::Com_GetClientDObj(rightHandDObjHandle + hand, 0);
+
+			if (!dobj || paused.gun != gunModels[hand])
+			{
+				return;
+			}
+
+			auto& effects = gunEffects[hand];
+
+			for (const auto& effect : paused.effects)
+			{
+				if (std::find(effects.begin(), effects.end(), effect) == effects.end())
+				{
+					Game::CG_PlayBoltedEffect(0, effect.fx, rightHandDObjHandle + hand, effect.tagName);
+					effects.push_back(effect);
+				}
+			}
+		}, Scheduler::Pipeline::CLIENT);
 	}
 
 	static float* FindMaterialConstant(const Game::Material* material, const unsigned int hash)
@@ -263,7 +309,18 @@ namespace Components::ViewModelFxSetup
 				StopGunEffect(hand, effect);
 			}
 
+			if (Weapon::IsMeleeWeaponShown() && !gunEffects[hand].empty())
+			{
+				pausedEffects[hand] = { gunModels[hand], gunEffects[hand] };
+			}
+
 			gunEffects[hand].clear();
+			gunModels[hand] = partCount > 1 ? parts[1].model : nullptr;
+
+			if (!Weapon::IsMeleeWeaponShown())
+			{
+				ResumeGunEffects(hand);
+			}
 
 			if (hand == 0)
 			{
@@ -360,7 +417,7 @@ namespace Components::ViewModelFxSetup
 		}
 
 		const Game::DObj* const dobj = Game::Com_GetClientDObj(rightHandDObjHandle + hand, 0);
-		GunEffect effect = { fx, 0xFE };
+		GunEffect effect = { fx, 0xFE, tagName };
 
 		if (!dobj || !Game::DObjGetBoneIndex(dobj, tagName, &effect.boneIndex))
 		{
@@ -537,6 +594,9 @@ namespace Components::ViewModelFxSetup
 			{
 				effects.clear();
 			}
+
+			pausedEffects = {};
+			gunModels = {};
 
 			// the materials may be gone with their fastfile
 			gunDials = {};

@@ -13,7 +13,8 @@
 //
 // The order: the engine reads an iwi as every mip level with its six faces, the smallest level first.
 // The iwis of the maps are a DDS file, every face with its levels, that was cut into pieces as if it
-// were sorted by level. The bytes are all there, but each face shows scraps of others.
+// were sorted by level. The bytes are all there, but each face shows scraps of others. A fastfile
+// should have every face with its levels, but those of the maps have the bytes of that same iwi.
 //
 // The brightness: maps from Black Ops 2 keep colour / alpha, and that relative to the light around the
 // probe. The shaders here read the colour alone and take it as it is, so metal shines like chrome.
@@ -27,6 +28,8 @@ namespace Components::ReflectionProbe
 		// Of a block of 4x4 for the compressed formats, of one texel for plain colours
 		std::uint32_t unitBytes = 0;
 		bool isPlain = false;
+		// Whether the pieces were in the wrong order
+		bool wasScrambled = false;
 		// Smallest level first, six faces each
 		std::vector<std::uint8_t> data;
 	};
@@ -34,6 +37,7 @@ namespace Components::ReflectionProbe
 	constexpr std::uint32_t faces = 6;
 	constexpr std::uint32_t dxt1Bytes = 8;
 	constexpr std::uint32_t dxt5Bytes = 16;
+	constexpr std::uint32_t plainBytes = 4;
 
 	// What the images of the maps with the right brightness have on average, of 255
 	constexpr float usualBrightness = 40.0f;
@@ -75,23 +79,24 @@ namespace Components::ReflectionProbe
 	}
 
 	// How far the second level is from being the first at half the size
-	inline float LevelMismatch(const std::uint8_t* data, std::uint32_t size, std::uint32_t blockBytes)
+	inline float LevelMismatch(const std::uint8_t* data, std::uint32_t size, std::uint32_t unitBytes, bool isPlain = false)
 	{
-		const std::uint32_t half = size / 8;
+		const std::uint32_t half = isPlain ? size / 2 : size / 8;
+		const auto green = [&](const std::uint8_t* unit) { return isPlain ? static_cast<float>(unit[1]) * 0.25f : BlockGreen(unit, unitBytes); };
 		float sum = 0.0f;
 
 		for (std::uint32_t face = 0; face < faces; ++face)
 		{
-			const auto* const first = data + Offset(size, face, 0, blockBytes);
-			const auto* const next = data + Offset(size, face, 1, blockBytes);
-			const auto at = [&](std::uint32_t x, std::uint32_t y) { return BlockGreen(first + (y * half * 2 + x) * blockBytes, blockBytes); };
+			const auto* const first = data + Offset(size, face, 0, unitBytes, isPlain);
+			const auto* const next = data + Offset(size, face, 1, unitBytes, isPlain);
+			const auto at = [&](std::uint32_t x, std::uint32_t y) { return green(first + (y * half * 2 + x) * unitBytes); };
 
 			for (std::uint32_t y = 0; y < half; ++y)
 			{
 				for (std::uint32_t x = 0; x < half; ++x)
 				{
 					const float mean = (at(x * 2, y * 2) + at(x * 2 + 1, y * 2) + at(x * 2, y * 2 + 1) + at(x * 2 + 1, y * 2 + 1)) * 0.25f;
-					sum += std::abs(mean - BlockGreen(next + (y * half + x) * blockBytes, blockBytes));
+					sum += std::abs(mean - green(next + (y * half + x) * unitBytes));
 				}
 			}
 		}
@@ -100,16 +105,16 @@ namespace Components::ReflectionProbe
 	}
 
 	// From every face with its levels, largest first, to the engine's order for an iwi
-	inline std::vector<std::uint8_t> SortByLevel(const std::uint8_t* data, std::uint32_t size, std::uint32_t blockBytes)
+	inline std::vector<std::uint8_t> SortByLevel(const std::uint8_t* data, std::uint32_t size, std::uint32_t unitBytes, bool isPlain = false)
 	{
-		std::vector<std::uint8_t> sorted(FaceBytes(size, blockBytes) * faces);
+		std::vector<std::uint8_t> sorted(FaceBytes(size, unitBytes, isPlain) * faces);
 
 		for (std::uint32_t face = 0; face < faces; ++face)
 		{
 			for (std::uint32_t level = 0; level < LevelCount(size); ++level)
 			{
-				const std::size_t bytes = LevelBytes(size, level, blockBytes);
-				std::memcpy(sorted.data() + Offset(size, face, level, blockBytes), data, bytes);
+				const std::size_t bytes = LevelBytes(size, level, unitBytes, isPlain);
+				std::memcpy(sorted.data() + Offset(size, face, level, unitBytes, isPlain), data, bytes);
 				data += bytes;
 			}
 		}
@@ -118,18 +123,18 @@ namespace Components::ReflectionProbe
 	}
 
 	// Undoes the cut: the pieces from the end of the file to its start are the DDS file again
-	inline std::vector<std::uint8_t> Reorder(const std::uint8_t* data, std::uint32_t size, std::uint32_t blockBytes)
+	inline std::vector<std::uint8_t> Reorder(const std::uint8_t* data, std::uint32_t size, std::uint32_t unitBytes, bool isPlain = false)
 	{
 		std::vector<std::uint8_t> file;
-		file.reserve(FaceBytes(size, blockBytes) * faces);
+		file.reserve(FaceBytes(size, unitBytes, isPlain) * faces);
 
 		for (std::uint32_t level = 0; level < LevelCount(size); ++level)
 		{
-			const auto* const piece = data + Offset(size, 0, level, blockBytes);
-			file.insert(file.end(), piece, piece + LevelBytes(size, level, blockBytes) * faces);
+			const auto* const piece = data + Offset(size, 0, level, unitBytes, isPlain);
+			file.insert(file.end(), piece, piece + LevelBytes(size, level, unitBytes, isPlain) * faces);
 		}
 
-		return SortByLevel(file.data(), size, blockBytes);
+		return SortByLevel(file.data(), size, unitBytes, isPlain);
 	}
 
 	// Colour / alpha of the 16 texels of a DXT5 block, 1 is white
@@ -174,8 +179,7 @@ namespace Components::ReflectionProbe
 	// brightened. Plain because the few dark steps of a compressed colour would show as green and pink.
 	inline Images Darken(const std::vector<std::uint8_t>& data, std::uint32_t size)
 	{
-		constexpr std::uint32_t plainBytes = 4;
-		Images result{ size, plainBytes, true, std::vector<std::uint8_t>(FaceBytes(size, plainBytes, true) * faces) };
+		Images result{ size, plainBytes, true, false, std::vector<std::uint8_t>(FaceBytes(size, plainBytes, true) * faces) };
 		std::array<std::array<float, 3>, 16> texels;
 
 		std::vector<float> bright;
@@ -237,27 +241,53 @@ namespace Components::ReflectionProbe
 		return result;
 	}
 
-	// The repaired images, or nothing if these are fine as they are
+	inline bool IsKnown(std::size_t bytes, std::uint32_t size, std::uint32_t unitBytes)
+	{
+		const bool isPlain = unitBytes == plainBytes;
+		return size >= 16 && !(size & (size - 1)) && (isPlain || unitBytes == dxt1Bytes || unitBytes == dxt5Bytes) && bytes == FaceBytes(size, unitBytes, isPlain) * faces;
+	}
+
+	// From what the engine would show and the other orders the data may be in, the one whose levels fit
+	inline std::optional<Images> Repair(std::vector<std::uint8_t> shown, std::vector<std::vector<std::uint8_t>> others, std::uint32_t size, std::uint32_t unitBytes)
+	{
+		Images result{ size, unitBytes, unitBytes == plainBytes, false, std::move(shown) };
+		float mismatch = LevelMismatch(result.data.data(), size, unitBytes, result.isPlain);
+
+		for (auto& other : others)
+		{
+			const float better = LevelMismatch(other.data(), size, unitBytes, result.isPlain);
+
+			// Among the images of real maps the right order is ahead by 1.39 at least
+			if (better * 1.2f < mismatch)
+			{
+				mismatch = better;
+				result.data = std::move(other);
+				result.wasScrambled = true;
+			}
+		}
+
+		if (unitBytes == dxt5Bytes && UsesAlpha(result.data))
+		{
+			auto dark = Darken(result.data, size);
+			dark.wasScrambled = result.wasScrambled;
+			return dark;
+		}
+
+		return result.wasScrambled ? std::optional(std::move(result)) : std::nullopt;
+	}
+
+	// The repaired images of an iwi, or nothing if these are fine as they are
 	inline std::optional<Images> Repair(const std::uint8_t* data, std::size_t bytes, std::uint32_t size, std::uint32_t blockBytes)
 	{
-		if (size < 16 || size & (size - 1) || (blockBytes != dxt1Bytes && blockBytes != dxt5Bytes) || bytes != FaceBytes(size, blockBytes) * faces)
-		{
-			return std::nullopt;
-		}
+		if (blockBytes == plainBytes || !IsKnown(bytes, size, blockBytes)) return std::nullopt;
+		return Repair({ data, data + bytes }, { Reorder(data, size, blockBytes) }, size, blockBytes);
+	}
 
-		Images result{ size, blockBytes, false, Reorder(data, size, blockBytes) };
-		const bool isScrambled = LevelMismatch(result.data.data(), size, blockBytes) * 1.5f < LevelMismatch(data, size, blockBytes);
-
-		if (!isScrambled)
-		{
-			result.data.assign(data, data + bytes);
-		}
-
-		if (blockBytes == dxt5Bytes && UsesAlpha(result.data))
-		{
-			return Darken(result.data, size);
-		}
-
-		return isScrambled ? std::optional(std::move(result)) : std::nullopt;
+	// The same for images from a fastfile, which may have plain colours too. Those keep their brightness.
+	inline std::optional<Images> RepairEmbedded(const std::uint8_t* data, std::size_t bytes, std::uint32_t size, std::uint32_t unitBytes)
+	{
+		if (!IsKnown(bytes, size, unitBytes)) return std::nullopt;
+		const bool isPlain = unitBytes == plainBytes;
+		return Repair(SortByLevel(data, size, unitBytes, isPlain), { Reorder(data, size, unitBytes, isPlain), { data, data + bytes } }, size, unitBytes);
 	}
 }

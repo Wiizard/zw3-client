@@ -66,11 +66,9 @@ namespace Components::RendererReflections
 		return image->mapType == Game::MAPTYPE_CUBE && image->name && std::strstr(image->name, "reflection_probe");
 	}
 
-	// The data as it stands in an iwi
-	inline void Keep(const Game::GfxImage* image, const std::uint8_t* data, std::size_t bytes, std::uint32_t size, std::uint32_t blockBytes, D3DFORMAT format)
+	inline void Keep(const Game::GfxImage* image, const std::optional<ReflectionProbe::Images>& repaired, D3DFORMAT format)
 	{
 		++seen;
-		const auto repaired = ReflectionProbe::Repair(data, bytes, size, blockBytes);
 
 		if (!repaired)
 		{
@@ -81,7 +79,8 @@ namespace Components::RendererReflections
 		{
 			image->texture.basemap->SetPrivateData(repairedKey, texture, sizeof(IUnknown*), D3DSPD_IUNKNOWN);
 			texture->Release();
-			++(repaired->isPlain ? darkened : sorted);
+			sorted += repaired->wasScrambled;
+			darkened += repaired->isPlain && format != D3DFMT_A8R8G8B8;
 		}
 	}
 
@@ -96,13 +95,12 @@ namespace Components::RendererReflections
 		}
 
 		const auto format = static_cast<D3DFORMAT>(loadDef->format);
-		const std::uint32_t blockBytes = format == D3DFMT_DXT1 ? ReflectionProbe::dxt1Bytes : ReflectionProbe::dxt5Bytes;
+		const std::uint32_t unitBytes = format == D3DFMT_A8R8G8B8 ? ReflectionProbe::plainBytes : format == D3DFMT_DXT1 ? ReflectionProbe::dxt1Bytes : ReflectionProbe::dxt5Bytes;
 		const auto bytes = static_cast<std::size_t>(loadDef->resourceSize);
 
-		if ((format == D3DFMT_DXT1 || format == D3DFMT_DXT5) && bytes == ReflectionProbe::FaceBytes(image->width, blockBytes) * ReflectionProbe::faces)
+		if (format == D3DFMT_A8R8G8B8 || format == D3DFMT_DXT1 || format == D3DFMT_DXT5)
 		{
-			const auto data = ReflectionProbe::SortByLevel(loadDef->data, image->width, blockBytes);
-			Keep(image, data.data(), bytes, image->width, blockBytes, format);
+			Keep(image, ReflectionProbe::RepairEmbedded(loadDef->data, bytes, image->width, unitBytes), format);
 		}
 	}
 
@@ -115,7 +113,8 @@ namespace Components::RendererReflections
 			return;
 		}
 
-		Keep(image, data, static_cast<std::size_t>(header->fileSizeForPicmip[0]) - sizeof(*header), static_cast<std::uint32_t>(header->dimensions[0]), static_cast<std::uint32_t>(blockBytes), format);
+		const auto bytes = static_cast<std::size_t>(header->fileSizeForPicmip[0]) - sizeof(*header);
+		Keep(image, ReflectionProbe::Repair(data, bytes, static_cast<std::uint32_t>(header->dimensions[0]), static_cast<std::uint32_t>(blockBytes)), format);
 	}
 
 	// Puts the texture that hangs on the image's own one under this key in its place

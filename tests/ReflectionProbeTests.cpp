@@ -83,7 +83,7 @@ namespace
 	// Images from real maps: name, then the bytes behind the header of the iwi
 	void CheckFiles(const std::filesystem::path& directory)
 	{
-		int count = 0, repaired = 0, plain = 0, unstable = 0;
+		int count = 0, repaired = 0, plain = 0, unstable = 0, different = 0, missed = 0;
 		float worst = 0.0f, brightest = 0.0f;
 
 		for (const auto& entry : std::filesystem::directory_iterator(directory))
@@ -100,10 +100,14 @@ namespace
 			if (!result)
 			{
 				std::printf("        untouched: %s, %u\n", entry.path().filename().string().c_str(), size);
+				missed += size >= 16;
 				continue;
 			}
 
+			const auto embedded = RepairEmbedded(file.data() + 32, file.size() - 32, size, blockBytes);
+			different += !embedded || embedded->data != result->data;
 			++repaired;
+			missed += !result->wasScrambled;
 			if (result->isPlain)
 			{
 				++plain;
@@ -119,6 +123,8 @@ namespace
 		std::printf("        %d images of maps: %d repaired, %d of them with new brightness of at most %.1f, worst mismatch of the others %.1f\n", count, repaired, plain, brightest, worst);
 		Check(count > 0 && brightest <= usualBrightness + 1.0f, "no image of a map is brighter than usual afterwards");
 		Check(unstable == 0, "a repaired image of a map is not repaired again");
+		Check(different == 0, "a fastfile with the same bytes gives the same image");
+		Check(missed == 0, "none with levels is left out");
 	}
 }
 
@@ -134,8 +140,44 @@ int main(int argc, char** argv)
 
 			std::printf("        %u texels, %u bytes a block: mismatch %.2f, scrambled %.2f\n", size, blockBytes, LevelMismatch(good.data(), size, blockBytes), LevelMismatch(bad.data(), size, blockBytes));
 			Check(!Repair(good.data(), good.size(), size, blockBytes), "an image in order stays as it is");
-			Check(result && !result->isPlain && result->data == good, "a scrambled image is put together again, byte by byte");
+			Check(result && !result->isPlain && result->wasScrambled && result->data == good, "a scrambled image is put together again, byte by byte");
+
+			std::vector<std::uint8_t> embedded;
+			for (std::uint32_t face = 0; face < faces; ++face)
+			{
+				for (std::uint32_t level = 0; level < LevelCount(size); ++level)
+				{
+					const auto* const from = good.data() + Offset(size, face, level, blockBytes);
+					embedded.insert(embedded.end(), from, from + LevelBytes(size, level, blockBytes));
+				}
+			}
+
+			const auto fromIwi = RepairEmbedded(bad.data(), bad.size(), size, blockBytes);
+			const auto fromSorted = RepairEmbedded(good.data(), good.size(), size, blockBytes);
+			Check(!RepairEmbedded(embedded.data(), embedded.size(), size, blockBytes), "an image of a fastfile in order stays as it is");
+			Check(fromIwi && fromIwi->data == good && fromSorted && fromSorted->data == good, "one with the bytes of an iwi is put together again");
 		}
+	}
+
+	{
+		// Plain colours, every face a slope of its own
+		constexpr std::uint32_t size = 128;
+		std::vector<std::uint8_t> good(FaceBytes(size, plainBytes, true) * faces), embedded;
+
+		for (std::uint32_t face = 0; face < faces; ++face)
+		{
+			for (std::uint32_t level = 0; level < LevelCount(size); ++level)
+			{
+				const std::uint32_t edge = size >> level;
+				auto* const to = good.data() + Offset(size, face, level, plainBytes, true);
+				for (std::uint32_t i = 0; i < edge * edge * plainBytes; ++i) to[i] = static_cast<std::uint8_t>(face * 30 + (i / plainBytes % edge) * (100 >> face) / edge);
+				embedded.insert(embedded.end(), to, to + edge * edge * plainBytes);
+			}
+		}
+
+		const auto fromIwi = RepairEmbedded(good.data(), good.size(), size, plainBytes);
+		Check(!RepairEmbedded(embedded.data(), embedded.size(), size, plainBytes), "plain colours of a fastfile in order stay as they are");
+		Check(fromIwi && fromIwi->isPlain && fromIwi->wasScrambled && fromIwi->data == good, "with the bytes of an iwi they are put in order, byte by byte");
 	}
 
 	const auto bright = MakeProbe(128, dxt5Bytes, 64);

@@ -97,6 +97,52 @@ namespace Components
 		{ 0x140038F83, 1, 0x200000 },
 	};
 
+	// The skinned cache has a copy of its normals beside it, 8 bytes for each
+	// vertex of 32, one block for each of the two frames in the image's own data.
+	// It has to grow with the cache: past its end lie the renderer's source state
+	// and the worker commands, which a crowd of zombies overwrote.
+	constexpr std::uintptr_t skinnedCacheNormals = 0x148CCCE64;
+	constexpr std::size_t skinnedCacheNormalsSize = 0x480000 / 32 * 8;
+	static const Utils::Hook::LeaSite skinnedCacheNormalsLea = { 0x14001BCEE, Utils::Hook::leaRdx, skinnedCacheNormals };
+
+	// Both frames find their block with index * 9 << 17.
+	static const std::uintptr_t skinnedCacheNormalsShifts[] = { 0x14001BD04, 0x14001BD21 };
+	static const std::uint8_t skinnedCacheNormalsShiftBytes[][4] = { { 0x48, 0xC1, 0xE1, 0x11 }, { 0x48, 0xC1, 0xE0, 0x11 } };
+	constexpr std::uint8_t budgetScaleShift = 2;
+	static_assert(budgetScale == 1 << budgetScaleShift);
+	static_assert(skinnedCacheNormalsSize == 9 << 17);
+
+	static bool RaiseSkinnedCacheNormals()
+	{
+		if (!Utils::Hook::IsLeaIntact(skinnedCacheNormalsLea))
+		{
+			return false;
+		}
+
+		for (std::size_t i = 0; i < std::size(skinnedCacheNormalsShifts); ++i)
+		{
+			if (!Utils::Hook::MatchesBytes(skinnedCacheNormalsShifts[i], skinnedCacheNormalsShiftBytes[i], sizeof(skinnedCacheNormalsShiftBytes[i])))
+			{
+				return false;
+			}
+		}
+
+		auto* const block = Utils::Hook::AllocateDataNear(skinnedCacheNormalsLea.address, 2 * skinnedCacheNormalsSize * budgetScale);
+
+		if (!block || !Utils::Hook::CanLeaReach(skinnedCacheNormalsLea, block))
+		{
+			return false;
+		}
+
+		for (std::size_t i = 0; i < std::size(skinnedCacheNormalsShifts); ++i)
+		{
+			Utils::Hook::Set<std::uint8_t>(skinnedCacheNormalsShifts[i] + 3, skinnedCacheNormalsShiftBytes[i][3] + budgetScaleShift);
+		}
+
+		Utils::Hook::PointLeaAt(skinnedCacheNormalsLea, block);
+		return true;
+	}
+
 	static bool RaiseRenderBudgets()
 	{
 		for (const BudgetSite& site : budgetSites)
@@ -105,6 +151,11 @@ namespace Components
 			{
 				return false;
 			}
+		}
+
+		if (!RaiseSkinnedCacheNormals())
+		{
+			return false;
 		}
 
 		for (const BudgetSite& site : budgetSites)

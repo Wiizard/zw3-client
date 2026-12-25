@@ -102,7 +102,7 @@ namespace Components
 
 		const auto launchParameters = Utils::String::Convert(Utils::GetLaunchParameters());
 
-		const std::string clientVersion = "4.0.0";
+		const std::string clientVersion = "5.0.0";
 		const std::string clientInfo = std::format("Client Info:\nZW3 Version: {}\nOS Version: {}\nParameters: {}",
 			clientVersion, osVersion, launchParameters);
 

@@ -3,6 +3,7 @@
 #include "PlayerMovement.hpp"
 #include "CollmapCollision.hpp"
 #include "Events.hpp"
+#include "TopDown.hpp"
 #include "ZombieCollision.hpp"
 #include "GSC/Script.hpp"
 #include "Logger.hpp"
@@ -411,7 +412,9 @@ namespace Components
 		}
 
 		ZombieCollision::BeginPmove(pm);
+		TopDown::BeginPmove(pm);
 		reinterpret_cast<decltype(&PmoveSingle_Stub)>(Utils::Hook::Rebase(PmoveSingle))(pm);
+		TopDown::EndPmove(pm);
 		ZombieCollision::EndPmove();
 	}
 

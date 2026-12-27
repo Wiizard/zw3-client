@@ -17,6 +17,7 @@ namespace Components
 		static bool HasRaisedTables();
 
 		static bool HasServerModelStrings();
+		static bool HasClientModelStrings();
 
 		static const char* CL_GetRumbleConfigString(int index);
 		static unsigned int SV_GetRumbleConfigStringConst(int index);

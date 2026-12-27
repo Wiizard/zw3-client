@@ -299,20 +299,24 @@ namespace Components
 		return reinterpret_cast<void*(*)(const char*)>(Utils::Hook::Rebase(FX_Register))(name);
 	}
 
-	constexpr std::uintptr_t modelNameCalls[] = { 0x1400E9BB4, 0x1400E9C4A, 0x1400EA1FA };
+	constexpr std::uintptr_t modelNameCalls[] = { 0x1400E9BB4, 0x1400E9C4A, 0x1400EA1FA, 0x1400D9CAA };
 
 	static const std::uint8_t modelNameCallBytes[][5] =
 	{
 		{ 0xE8, 0x07, 0xAC, 0x00, 0x00 },
 		{ 0xE8, 0x71, 0xAB, 0x00, 0x00 },
 		{ 0xE8, 0xC1, 0xA5, 0x00, 0x00 },
+		{ 0xE8, 0x11, 0xAB, 0x01, 0x00 },
 	};
+
+	static_assert(std::size(modelNameCallBytes) == std::size(modelNameCalls));
 
 	constexpr std::uintptr_t CG_ServerCommand_ConfigStringModifiedCall = 0x1400E65D7;
 
 	static const std::uint8_t configStringModifiedCall[] = { 0xE8, 0x54, 0xF8, 0xFF, 0xFF };
 
-	static Utils::Hook modelNameHooks[3];
+	static Utils::Hook modelNameHooks[std::size(modelNameCalls)];
+	static bool hasClientModelStrings = false;
 	static Utils::Hook configStringModifiedHook;
 
 	static int ModelConfigStringIndex(int index)
@@ -427,6 +431,8 @@ namespace Components
 		}
 
 		configStringModifiedHook.Quick();
+
+		hasClientModelStrings = true;
 	}
 
 	enum class ServerSiteKind
@@ -609,6 +615,7 @@ namespace Components
 		{ 0x1401AAFF2, false },
 		{ 0x14019B4CB, false },
 		{ 0x14019B708, false },
+		{ 0x1401AC1A4, false },
 	};
 
 	static Utils::Hook modelStringReadHooks[std::size(modelStringReads)];
@@ -1076,6 +1083,11 @@ namespace Components
 	bool ConfigStrings::HasServerModelStrings()
 	{
 		return hasServerModelStrings;
+	}
+
+	bool ConfigStrings::HasClientModelStrings()
+	{
+		return hasClientModelStrings;
 	}
 
 	const char* ConfigStrings::CL_GetRumbleConfigString(int index)

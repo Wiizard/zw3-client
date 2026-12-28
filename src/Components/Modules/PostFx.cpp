@@ -11,6 +11,7 @@
 #include "RendererCamera.hpp"
 #include "RendererDepthBias.hpp"
 #include "RendererMaterials.hpp"
+#include "RendererModelDepth.hpp"
 #include "RendererQuality.hpp"
 #include "RendererSceneCopy.hpp"
 #include "RendererSceneDepth.hpp"
@@ -218,6 +219,9 @@ namespace Components
 			}
 
 			view.hasPrevious = true;
+			view.models = RendererModelDepth::Texture();
+			view.shift[0] = RendererCamera::shift[0];
+			view.shift[1] = -RendererCamera::shift[1];
 		}
 
 		return view;
@@ -482,6 +486,11 @@ namespace Components
 			Logger::Error("postfx: the start of a view differs, no calmer picture and no reflecting floors\n");
 		}
 
+		if (!RendererModelDepth::Install(IsCalmWanted))
+		{
+			Logger::Error("postfx: the depth pass differs, things that move are washed out a little\n");
+		}
+
 		RendererSceneCopy::onEffects = ShadeBeforeEffects;
 
 		Events::OnDvarInit([]
@@ -498,6 +507,7 @@ namespace Components
 		Renderer::OnDeviceRecoveryBegin([]
 		{
 			pass.Release();
+			RendererModelDepth::Release();
 			RendererMaterials::floorReflections = nullptr;
 			isFailureReported = false;
 		});

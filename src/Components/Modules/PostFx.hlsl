@@ -39,7 +39,8 @@ float4 sunColor : register(c10);
 float4 previousX : register(c11);
 float4 previousY : register(c12);
 float4 previousW : register(c13);
-// x 1 when several frames were put together, which leaves no jagged edges
+// x 1 when several frames were put together, which leaves no jagged edges, yz how far this frame is shifted, in texels,
+// w 1 when it is known where things are that move by themselves
 float4 calmControl : register(c14);
 
 static const float3 luminance = float3(0.2126, 0.7152, 0.0722);
@@ -197,8 +198,12 @@ float4 OcclusionBlur(float2 uv : TEXCOORD0) : COLOR
 // draws every frame shifted by a part of a pixel, and this adds them up: each place is looked up where it
 // was in the last picture. Only the camera's movement is followed. What moves by itself no longer fits
 // the colours around the pixel, and what does not fit them is dropped, so nothing leaves a trail.
+// What is left of it there are wrong colours that happen to fit, a figure looks grainy and washed out with
+// them. Where a figure has moved it is shown as in this frame alone, with the shift taken back.
 
 sampler2D historyMap : register(s7);
+// The depth of figures, weapons and doors, also where something hides them
+sampler2D modelMap : register(s8);
 
 float3 ToYcc(float3 c)
 {
@@ -241,12 +246,42 @@ float Fits(float2 at, float3 least, float3 most)
 	return all(there >= least && there <= most);
 }
 
+// How much a figure, a weapon or a door has moved on its own here, 0 to 1. Both pictures are looked at softly, or
+// every fine detail that falls between the pixels of one frame would count.
+float Moving(float2 at, float2 before, float3 soft, float range, uniform bool isLight)
+{
+	const float there = tex2Dlod(modelMap, float4(at, 0.0, 0.0)).r;
+	const float seen = tex2Dlod(depthMap, float4(at, 0.0, 0.0)).r;
+	float moving = 0.0;
+
+	[branch] if (calmControl.w > 0.0 && abs(there) > 0.001 && abs(there - seen) < 0.01 + 0.001 * abs(seen))
+	{
+		float3 past = 0.0;
+
+		for (int i = 0; i < 4; ++i)
+		{
+			const float2 side = isLight ? float2(i % 2 ? 0.0 : 1.0, i % 2 ? 1.0 : 0.0) * (i < 2 ? -0.67 : 0.67) : float2(i % 2 ? 0.5 : -0.5, i < 2 ? -0.5 : 0.5);
+			past += tex2Dlod(historyMap, float4(before + side * sourceTexel.xy, 0.0, 0.0)).rgb;
+		}
+
+		const float3 change = abs(ToYcc(past * 0.25) - soft);
+		moving = smoothstep(0.08, 0.25, max(change.x, max(change.y, change.z)) / (range + 0.02));
+	}
+
+	return moving;
+}
+
 // The light one looks at the four neighbours beside the pixel instead of all eight
 float4 AddUp(float2 uv, uniform bool isLight)
 {
 	const float2 t = sourceTexel.xy;
 	const float3 center = ToYcc(Source(uv));
 	float3 low = center, high = center, sum = center, squares = center * center;
+	float2 off = calmControl.yz;
+	float share = exp(-2.3 * dot(off, off));
+	float4 alone = float4(center, 1.0) * share;
+	share = exp(-0.7 * dot(off, off));
+	float4 soft = float4(center, 1.0) * share;
 
 	for (int y = -1; y <= 1; ++y)
 	{
@@ -259,6 +294,11 @@ float4 AddUp(float2 uv, uniform bool isLight)
 				high = max(high, other);
 				sum += other;
 				squares += other * other;
+				off = float2(x, y) - calmControl.yz;
+				share = exp(-2.3 * dot(off, off));
+				alone += float4(other, 1.0) * share;
+				share = exp(-0.7 * dot(off, off));
+				soft += float4(other, 1.0) * share;
 			}
 		}
 	}
@@ -309,6 +349,7 @@ float4 AddUp(float2 uv, uniform bool isLight)
 		kept = tex2Dlod(historyMap, float4(before, 0.0, 0.0)).a;
 	}
 
+	const float isMoving = Moving(nearest, before, soft.rgb / soft.a, most.x - least.x - 0.06, isLight);
 	past = ToYcc(past);
 	float3 last = clamp(past, low, high);
 	float known = min(kept + 0.34, 1.0);
@@ -337,7 +378,9 @@ float4 AddUp(float2 uv, uniform bool isLight)
 	const float then = (1.0 - weight) / (1.0 + last.x);
 	const float isOutside = any(before != saturate(before));
 
-	return float4(FromYcc(lerp(lerp(last, center, now / (now + then)), center, isOutside)), known);
+	const float3 together = lerp(lerp(last, center, now / (now + then)), center, isOutside);
+
+	return float4(FromYcc(lerp(together, alone.rgb / alone.a, isMoving)), known);
 }
 
 float4 Temporal(float2 uv : TEXCOORD0) : COLOR

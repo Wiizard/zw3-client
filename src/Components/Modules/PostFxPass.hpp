@@ -49,6 +49,8 @@ namespace Components
 		{
 			// Distance along the view direction in game units, 0 where there is nothing
 			IDirect3DTexture9* depth = nullptr;
+			// The same of the things alone that can move by themselves, if known
+			IDirect3DTexture9* models = nullptr;
 			// Of half the field of view
 			float tangentX = 1.0f, tangentY = 1.0f;
 			// How far one unit to the right, up and forward goes up in the world
@@ -63,6 +65,8 @@ namespace Components
 			// Right, up, forward and one of a place to x, y and w on the last picture
 			float previous[3][4] = {};
 			bool hasPrevious = false;
+			// Of this picture, in texels to the right and down
+			float shift[2] = {};
 		};
 
 		PostFxPass() = default;
@@ -244,7 +248,8 @@ namespace Components
 		static constexpr DWORD hazeSampler = 5;
 		static constexpr DWORD glowSampler = 6;
 		static constexpr DWORD historySampler = 7;
-		static constexpr DWORD samplerCount = 8;
+		static constexpr DWORD modelSampler = 8;
+		static constexpr DWORD samplerCount = 9;
 		// Where the engine's shaders read the reflections
 		static constexpr DWORD reflectionSampler = 14;
 		static constexpr unsigned int minLevelSize = 8;
@@ -498,7 +503,7 @@ namespace Components
 				d->SetSamplerState(sampler, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
 				d->SetSamplerState(sampler, D3DSAMP_ADDRESSW, D3DTADDRESS_CLAMP);
 				// Between a near and a far depth there is nothing
-				const DWORD filter = sampler == depthSampler ? D3DTEXF_POINT : D3DTEXF_LINEAR;
+				const DWORD filter = sampler == depthSampler || sampler == modelSampler ? D3DTEXF_POINT : D3DTEXF_LINEAR;
 				d->SetTexture(sampler, nullptr);
 				d->SetSamplerState(sampler, D3DSAMP_MINFILTER, filter);
 				d->SetSamplerState(sampler, D3DSAMP_MAGFILTER, filter);
@@ -602,9 +607,13 @@ namespace Components
 
 			if (this->hasHistory && view.hasPrevious)
 			{
+				const float calm[4] = { 0.0f, view.shift[0], view.shift[1], view.models ? 1.0f : 0.0f };
+				d->SetPixelShaderConstantF(14, calm, 1);
 				d->SetTexture(historySampler, last.texture);
+				d->SetTexture(modelSampler, view.models);
 				this->DrawQuad(settings.isLight ? TEMPORAL_LIGHT : TEMPORAL, next, image);
 				d->SetTexture(historySampler, nullptr);
+				d->SetTexture(modelSampler, nullptr);
 			}
 			else
 			{

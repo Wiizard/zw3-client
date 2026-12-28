@@ -13,6 +13,9 @@ namespace Components
 		static bool Exists(const std::string& file);
 		static std::optional<std::filesystem::path> FindZoneFile(const std::string& name);
 
+		// The zone memory a fastfile takes once loaded, as its own header says. Nothing for a signed one.
+		static std::optional<std::uint64_t> ReadZoneMemory(const std::filesystem::path& path);
+
 		static std::string Current();
 		static bool Ready();
 

@@ -1139,6 +1139,85 @@ namespace Components
 		return path;
 	}
 
+	std::optional<std::uint64_t> FastFiles::ReadZoneMemory(const std::filesystem::path& path)
+	{
+		// magic, version, whether it may be downloaded, and when it was built
+		constexpr std::size_t streamAt = 21;
+
+		std::array<std::uint8_t, 4096> file{};
+		std::ifstream input(path, std::ios::binary);
+		input.read(reinterpret_cast<char*>(file.data()), static_cast<std::streamsize>(file.size()));
+		const auto length = static_cast<std::size_t>(input.gcount());
+
+		if (length <= streamAt)
+		{
+			return std::nullopt;
+		}
+
+		std::uint64_t magic;
+		std::uint32_t version;
+		std::memcpy(&magic, file.data(), sizeof(magic));
+		std::memcpy(&version, file.data() + sizeof(magic), sizeof(version));
+
+		const bool isZW3 = magic == (XFILE_HEADER_ZW3 | static_cast<std::uint64_t>(XFILE_VERSION_ZW3) << 32);
+		const bool isIW4x = magic == (XFILE_HEADER_IW4X | static_cast<std::uint64_t>(XFILE_VERSION_IW4X) << 32);
+
+		if (version != XFILE_VERSION || (!isZW3 && !isIW4x && magic != XFILE_MAGIC_UNSIGNED))
+		{
+			return std::nullopt;
+		}
+
+		// What goes before the header inside of the stream
+		const std::size_t skipped = isZW3 ? zw3NonceSize : isIW4x ? 1 : 0;
+		std::array<std::uint8_t, zw3NonceSize + sizeof(Game::XFile)> head{};
+		const std::size_t wanted = skipped + sizeof(Game::XFile);
+
+		z_stream stream{};
+		stream.next_in = file.data() + streamAt;
+		stream.avail_in = static_cast<uInt>(length - streamAt);
+		stream.next_out = head.data();
+		stream.avail_out = static_cast<uInt>(wanted);
+
+		if (::inflateInit2_(&stream, 15, ZLIB_VERSION, static_cast<int>(sizeof(z_stream))) != Z_OK)
+		{
+			return std::nullopt;
+		}
+
+		const int result = ::inflate(&stream, Z_SYNC_FLUSH);
+		const bool isRead = (result == Z_OK || result == Z_STREAM_END) && stream.avail_out == 0;
+		::inflateEnd(&stream);
+
+		if (!isRead)
+		{
+			return std::nullopt;
+		}
+
+		if (isZW3)
+		{
+			Utils::AesCtr ctr;
+
+			if (!ctr.Start(zw3ZoneKey.data(), zw3ZoneKey.size(), head.data()) || !ctr.Crypt(head.data() + skipped, sizeof(Game::XFile)))
+			{
+				return std::nullopt;
+			}
+		}
+		else if (isIW4x)
+		{
+			std::uint8_t previous = 0;
+			Utils::DecodeIW4xZone(head.data(), wanted, previous);
+		}
+
+		Game::XFile zone;
+		std::memcpy(&zone, head.data() + skipped, sizeof(zone));
+
+		std::uint64_t memory = 0;
+		for (const auto block : zone.blockSize) memory += block;
+
+		// Far more than the engine has room for was read from the wrong place
+		constexpr std::uint64_t most = 2048ull * 1024 * 1024;
+		return memory > 0 && memory < most ? std::optional(memory) : std::nullopt;
+	}
+
 	bool FastFiles::Exists(const std::string& file)
 	{
 		std::string zoneName = file;

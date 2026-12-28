@@ -1213,6 +1213,21 @@ namespace Components
         return Engine::ZoneFile (map);
       }
 
+      // Return the memory a zone takes once loaded, or nullopt if its file
+      // can't be read.
+      //
+      optional<uint64_t>
+      loaded_size (const filesystem::path& f)
+      {
+        error_code ec;
+        const uintmax_t n (filesystem::file_size (f, ec));
+
+        if (ec)
+          return nullopt;
+
+        return Engine::ZoneMemory (f).value_or (estimate (n));
+      }
+
       // Measure what there is room for. Only valid while the database is
       // idle, since its thread is what allocates zone memory and entries.
       //
@@ -1997,22 +2012,19 @@ namespace Components
         {
           if (optional<filesystem::path> f = zone_file (st->map))
           {
-            error_code ec;
-            const uintmax_t n (filesystem::file_size (*f, ec));
-
-            if (!ec)
+            if (const optional<uint64_t> n = loaded_size (*f))
             {
               installed.push_back (st);
-              sizes.push_back (n);
+              sizes.push_back (*n);
 
-              LogLine{} << format ("backdrop:   {} at {} ({} MiB)",
+              LogLine{} << format ("backdrop:   {} at {} ({} MiB loaded)",
                                    st->map,
                                    f->string (),
-                                   n / (1024 * 1024));
+                                   *n / (1024 * 1024));
             }
             else
               LogLine{} << "backdrop:   " << st->map << " at " << f->string ()
-                        << " is unreadable: " << ec.message ();
+                        << " is unreadable";
           }
           else
             LogLine{} << "backdrop:   " << st->map << " is not installed";
@@ -2052,11 +2064,7 @@ namespace Components
 
           for (const string& n: s.zones)
             if (optional<filesystem::path> f = zone_file (n))
-            {
-              error_code ec;
-              const uintmax_t z (filesystem::file_size (*f, ec));
-              if (!ec) extra_size += z;
-            }
+              extra_size += loaded_size (*f).value_or (0);
 
           const resources room (measure ());
           vector<const stage*> fitting;
@@ -2080,7 +2088,7 @@ namespace Components
         }
 
         const stage& st (pick_stage (installed, s.seed));
-        uint64_t file_size (
+        uint64_t loaded (
           sizes[static_cast<size_t> (ranges::find (installed, &st) -
                                      installed.begin ())]);
 
@@ -2091,11 +2099,8 @@ namespace Components
 
         if (!base.empty ())
         {
-          error_code ec;
-          const uintmax_t z (filesystem::file_size (*zone_file (base), ec));
-
-          if (!ec)
-            file_size += z;
+          if (const optional<uint64_t> z = loaded_size (*zone_file (base)))
+            loaded += *z;
           else
             base.clear ();
         }
@@ -2109,13 +2114,10 @@ namespace Components
         {
           if (optional<filesystem::path> f = zone_file (n))
           {
-            error_code ec;
-            const uintmax_t z (filesystem::file_size (*f, ec));
-
-            if (!ec)
+            if (const optional<uint64_t> z = loaded_size (*f))
             {
               extra.push_back (&n);
-              file_size += z;
+              loaded += *z;
             }
           }
           else
@@ -2125,14 +2127,14 @@ namespace Components
         // Make sure it fits (see backdrop/budget.hxx).
         //
         const resources r (measure ());
-        const requirement q (require (file_size));
+        const requirement q (require (loaded));
 
-        LogLine{} << format ("backdrop: {} is {} MiB on disk; {} MiB of zone "
+        LogLine{} << format ("backdrop: {} takes {} MiB loaded; {} MiB of zone "
                              "memory, {} MiB of physical memory, and {} asset "
                              "entries are free, {} MiB, {} MiB, and {} are "
                              "needed",
                              st.map,
-                             file_size / (1024 * 1024),
+                             loaded / (1024 * 1024),
                              r.zone_free / (1024 * 1024),
                              r.physical_free / (1024 * 1024),
                              r.entries_free,
@@ -3332,6 +3334,16 @@ namespace Components
 
           free_level_zones (h, s.zones);
         }
+
+        // Our map went in through the one usermap slot (Engine::LoadMap), and
+        // a backdrop that starts while this load is under way (the load
+        // screen draws the menus) takes that slot after the level's IWD was
+        // mounted, and keeps it through the free above. Mount the level's
+        // IWD again, or its images that only it has fail to load: weapon,
+        // HUD, effect and filter images, which are read from it later.
+        //
+        if (map != nullptr)
+          Maps::PrepareUsermap (map, false, false);
 
         level_load_original (map);
       }

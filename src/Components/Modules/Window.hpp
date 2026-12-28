@@ -26,6 +26,7 @@ namespace Components
 
 		static bool IsLoadingScreenMovable();
 		static void ApplyDisplayModeDvars();
+		static bool HasPendingDisplayMode();
 		static bool IsDragging();
 
 		static void PumpLoadingEvents();

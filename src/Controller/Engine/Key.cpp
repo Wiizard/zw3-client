@@ -4,8 +4,10 @@
 #include "Controller/Engine/Engine.hpp"
 #include "Controller/Aim/Deadzone.hpp"
 #include "Controller/Mapping/Physical.hpp"
+#include "Controller/Mapping/StickLayout.hpp"
 
 #include "Components/Modules/Command.hpp"
+#include "Components/Modules/UIFeeder.hpp"
 
 namespace Controller::Engine
 {
@@ -39,6 +41,28 @@ namespace Controller::Engine
 		{ Button::DpadDown, EngineKey::DpadDown },
 		{ Button::DpadLeft, EngineKey::DpadLeft },
 		{ Button::DpadRight, EngineKey::DpadRight },
+	};
+
+	struct ScriptCommand
+	{
+		const char* bound;
+		const char* notified;
+	};
+
+	// Scripts listen for the keyboard commands, which no controller button is
+	// bound to. They are told about these without executing them a second time.
+	static constexpr ScriptCommand scriptCommands[] =
+	{
+		{ "+stance", "togglecrouch" },
+		{ "+speed_throw", "+toggleads_throw" },
+		{ "+usereload", "+activate" },
+		{ "+usereload", "+reload" },
+	};
+
+	static constexpr const char* moveCommands[2][2] =
+	{
+		{ "+back", "+forward" },
+		{ "+moveleft", "+moveright" },
 	};
 
 	struct MenuKey
@@ -106,6 +130,53 @@ namespace Controller::Engine
 		}
 	}
 
+	static bool IsUpKey(EngineKey key) noexcept
+	{
+		return key == EngineKey::DpadUp || key == EngineKey::ApadUp || key == EngineKey::RStickUp;
+	}
+
+	static bool IsDownKey(EngineKey key) noexcept
+	{
+		return key == EngineKey::DpadDown || key == EngineKey::ApadDown || key == EngineKey::RStickDown;
+	}
+
+	// A list wraps around at its ends, so up and down alone never leave it.
+	static bool IsAtListEnd(Game::itemDef_s* item, bool isUp)
+	{
+		if (!item || item->type != Game::ITEM_TYPE_LISTBOX || (item->window.staticFlags & Game::WINDOW_STATIC_HORIZONTAL_SCROLL))
+		{
+			return false;
+		}
+
+		const Game::listBoxDef_s* const listBox = Game::Item_GetListBoxDef(item);
+
+		if (!listBox)
+		{
+			return false;
+		}
+
+		int first = item->cursorPos[localClient];
+		int last = first;
+
+		if (listBox->notselectable)
+		{
+			first = listBox->startPos[localClient];
+			last = first;
+
+			if (listBox->elementHeight > 0.0f)
+			{
+				last += static_cast<int>(item->window.rect.h / listBox->elementHeight) - 1;
+			}
+		}
+
+		if (isUp)
+		{
+			return first <= 0;
+		}
+
+		return last >= Components::UIFeeder::FeederCount(localClient, item->special) - 1;
+	}
+
 	static int BindingFor(EngineKey key) noexcept
 	{
 		return Game::playerKeys[localClient].keys[static_cast<int>(key)].binding;
@@ -137,6 +208,54 @@ namespace Controller::Engine
 		}
 
 		return Mapping::ToEngineKey(Mapping::ApadInput{ which, direction });
+	}
+
+	static bool IsHoldBinding(int binding) noexcept
+	{
+		return binding != 0 && binding < lastPlusBinding && (binding & 1) != 0;
+	}
+
+	static void NotifyScripts(int binding, bool isDown)
+	{
+		struct Pair
+		{
+			int bound;
+			int notified;
+		};
+
+		static const auto pairs = []
+		{
+			std::array<Pair, std::size(scriptCommands)> resolved{};
+
+			for (std::size_t i = 0; i != resolved.size(); ++i)
+			{
+				resolved[i] = { Game::Key_GetBindingForCmd(scriptCommands[i].bound), Game::Key_GetBindingForCmd(scriptCommands[i].notified) };
+			}
+
+			return resolved;
+		}();
+
+		if (binding == 0)
+		{
+			return;
+		}
+
+		for (const auto& pair : pairs)
+		{
+			if (pair.bound != binding)
+			{
+				continue;
+			}
+
+			if (isDown)
+			{
+				NotifyBinding(localClient, pair.notified);
+			}
+			else if (IsHoldBinding(pair.notified))
+			{
+				NotifyBinding(localClient, pair.notified + 1);
+			}
+		}
 	}
 
 	static float AdsLerp() noexcept
@@ -326,6 +445,7 @@ namespace Controller::Engine
 		}
 
 		this->DispatchApad(time);
+		this->NotifyMovement();
 		this->DispatchButtons(current, time);
 
 		this->buttons = current;
@@ -337,6 +457,7 @@ namespace Controller::Engine
 		// XInput suppresses unchanged packets. Held sticks must still repeat.
 		this->wasDeflected = this->isDeflected;
 		this->DispatchApad(time);
+		this->NotifyMovement();
 		this->DispatchButtons(this->buttons, time);
 	}
 
@@ -387,6 +508,58 @@ namespace Controller::Engine
 				}
 
 				this->Emit(negativeKey, event, time);
+			}
+		}
+	}
+
+	void KeyDispatcher::NotifyMovement()
+	{
+		const Mapping::StickLayout layout = Mapping::StickLayoutFromName(Read(this->dvars.sticksConfig, "thumbstick_default"));
+		const bool isBlocked = Game::Key_IsCatcherActive(localClient, Game::KEYCATCH_MASK_ANY)
+			&& Game::UI_GetActiveMenu(localClient) != Game::UIMENU_SCOREBOARD;
+
+		for (std::size_t i = 0; i != axisCount; ++i)
+		{
+			Stick which = Stick::Left;
+
+			if (i < 2)
+			{
+				which = Stick::Right;
+			}
+
+			const Mapping::VirtualAxis axis = Mapping::AxisFor(layout, which, (i % 2) == 0);
+
+			if (axis != Mapping::VirtualAxis::Forward && axis != Mapping::VirtualAxis::Side)
+			{
+				continue;
+			}
+
+			std::size_t move = 0;
+
+			if (axis == Mapping::VirtualAxis::Side)
+			{
+				move = 1;
+			}
+
+			for (std::size_t end = 0; end != 2; ++end)
+			{
+				const bool isMoving = !isBlocked && this->isDeflected[i][end];
+
+				if (this->isMoveNotified[move][end] == isMoving)
+				{
+					continue;
+				}
+
+				this->isMoveNotified[move][end] = isMoving;
+
+				int binding = Game::Key_GetBindingForCmd(moveCommands[move][end]);
+
+				if (binding != 0 && !isMoving)
+				{
+					++binding;
+				}
+
+				NotifyBinding(localClient, binding);
 			}
 		}
 	}
@@ -548,21 +721,16 @@ namespace Controller::Engine
 
 			if (binding != 0)
 			{
-				static const int stanceBinding = Game::Key_GetBindingForCmd("+stance");
-				if (event == KeyEvent::Pressed && binding == stanceBinding)
-				{
-					// ZW3's slide script listens for togglecrouch. Send that
-					// notification without executing a second stance change.
-					NotifyStancePress(localClient);
-				}
+				if (event == KeyEvent::Pressed) NotifyScripts(binding, true);
 				Components::Command::ExecBinding(localClient, binding, keyNum);
 			}
 
 			return;
 		}
 
-		if (binding != 0 && binding < lastPlusBinding && (binding & 1) != 0)
+		if (IsHoldBinding(binding))
 		{
+			NotifyScripts(binding, false);
 			Components::Command::ExecBinding(localClient, binding + 1, keyNum);
 		}
 
@@ -659,11 +827,25 @@ namespace Controller::Engine
 			return;
 		}
 
+		const bool isFreshPress = Game::playerKeys[localClient].keys[static_cast<int>(key)].repeats == 1;
+		const bool isListKey = isFreshPress && (IsUpKey(key) || IsDownKey(key));
+		const bool isLeavingList = isListKey && focused >= 0 && focused < menu->itemCount && IsAtListEnd(menu->items[focused], IsUpKey(key));
+
 		for (const auto& menuKey : menuKeys)
 		{
 			if (menuKey.controller == key)
 			{
 				int routed = menuKey.keyboard;
+
+				if (isLeavingList && IsUpKey(key))
+				{
+					routed = Game::K_LEFTARROW;
+				}
+				else if (isLeavingList)
+				{
+					routed = Game::K_RIGHTARROW;
+				}
+
 				if (key == EngineKey::ButtonStart && menu && menu->window.name && std::strcmp(menu->window.name, "main_text") == 0)
 				{
 					routed = Game::K_ENTER;
@@ -720,6 +902,7 @@ namespace Controller::Engine
 		this->releasedAt = {};
 		this->isDeflected = {};
 		this->wasDeflected = {};
+		this->NotifyMovement();
 		this->nextScroll = {};
 		this->scrollHoldStart = {};
 		this->menuKeyRoutes = {};

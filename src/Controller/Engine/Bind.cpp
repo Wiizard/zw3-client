@@ -3,6 +3,7 @@
 #include "Controller/Engine/Bind.hpp"
 #include "Controller/Engine/Engine.hpp"
 #include "Controller/Mapping/Binding.hpp"
+#include "Controller/Mapping/StickLayout.hpp"
 
 namespace Controller::Engine
 {
@@ -28,6 +29,31 @@ namespace Controller::Engine
 	{
 		{ "+melee_breath", "+holdbreath" },
 		{ "togglescores", "+scores" },
+	};
+
+	// Shown instead when no controller button is bound to the command itself.
+	static constexpr CommandSwap hintCommands[] =
+	{
+		{ "+toggleads_throw", "+speed_throw" },
+		{ "toggleads", "+speed_throw" },
+		{ "+sprint", "+breath_sprint" },
+		{ "togglecrouch", "+stance" },
+	};
+
+	struct MoveHint
+	{
+		const char* command;
+		Mapping::VirtualAxis axis;
+		EngineKey left;
+		EngineKey right;
+	};
+
+	static constexpr MoveHint moveHints[] =
+	{
+		{ "+forward", Mapping::VirtualAxis::Forward, EngineKey::ApadUp, EngineKey::RStickUp },
+		{ "+back", Mapping::VirtualAxis::Forward, EngineKey::ApadDown, EngineKey::RStickDown },
+		{ "+moveleft", Mapping::VirtualAxis::Side, EngineKey::ApadLeft, EngineKey::RStickLeft },
+		{ "+moveright", Mapping::VirtualAxis::Side, EngineKey::ApadRight, EngineKey::RStickRight },
 	};
 
 	static std::string NameForBinding(int binding)
@@ -285,7 +311,48 @@ namespace Controller::Engine
 		Game::Dvar_SetString(this->dvars.buttonsConfig, customLayout);
 	}
 
-	std::size_t BindBridge::CommandKeys(int client, bool isControllerInUse, const char* command, int (&keys)[2])
+	std::size_t BindBridge::CommandKeys(int client, bool isControllerInUse, const char* command, int (&keys)[2]) const
+	{
+		const std::size_t count = BoundKeys(client, isControllerInUse, command, keys);
+
+		if (count != 0 || command == nullptr || !isControllerInUse)
+		{
+			return count;
+		}
+
+		for (const auto& swap : hintCommands)
+		{
+			if (std::strcmp(command, swap.from) == 0)
+			{
+				return BoundKeys(client, isControllerInUse, swap.to, keys);
+			}
+		}
+
+		for (const auto& hint : moveHints)
+		{
+			if (std::strcmp(command, hint.command) != 0)
+			{
+				continue;
+			}
+
+			const auto layout = Mapping::StickLayoutFromName(Read(this->dvars.sticksConfig, "thumbstick_default"));
+			const bool isHorizontal = hint.axis == Mapping::VirtualAxis::Side;
+
+			EngineKey key = hint.right;
+
+			if (Mapping::AxisFor(layout, Stick::Left, isHorizontal) == hint.axis)
+			{
+				key = hint.left;
+			}
+
+			keys[0] = static_cast<int>(key);
+			return 1;
+		}
+
+		return 0;
+	}
+
+	std::size_t BindBridge::BoundKeys(int client, bool isControllerInUse, const char* command, int (&keys)[2])
 	{
 		keys[0] = -1;
 		keys[1] = -1;

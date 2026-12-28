@@ -842,8 +842,15 @@ namespace Components
 	// vid_restart there reloads the whole front end for nothing.
 	static void CL_Snd_Restart_f_Hk()
 	{
-		bool pendingVideo = false;
-		reinterpret_cast<void(*)(void(*)(Game::dvar_t*, void*), void*)>(Utils::Hook::Rebase(Dvar_ForEach))(FindPendingVideoLatch, &pendingVideo);
+		// Full screen and the window border are not latched: Apply changes
+		// r_fullscreen and r_noborder, and only a renderer restart turns them
+		// into r_displayMode.
+		bool pendingVideo = Window::HasPendingDisplayMode();
+
+		if (!pendingVideo)
+		{
+			reinterpret_cast<void(*)(void(*)(Game::dvar_t*, void*), void*)>(Utils::Hook::Rebase(Dvar_ForEach))(FindPendingVideoLatch, &pendingVideo);
+		}
 
 		reinterpret_cast<void(*)()>(Utils::Hook::Rebase(CL_Snd_Restart_f))();
 
@@ -1368,10 +1375,12 @@ namespace Components
 		{
 			Utils::Hook::Nop(MainWndProc_ExecutionStateCall, 6);
 
+			// This only resets the display's idle timer, so every few seconds is plenty. Called
+			// every rendered frame it sometimes blocked the frame for up to 250 ms.
 			Scheduler::Loop([]
 			{
 				SetThreadExecutionState(ES_DISPLAY_REQUIRED);
-			}, Scheduler::Pipeline::RENDERER);
+			}, Scheduler::Pipeline::ASYNC, std::chrono::seconds(10));
 		}
 		else
 		{

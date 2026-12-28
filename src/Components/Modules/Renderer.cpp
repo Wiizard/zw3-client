@@ -7,8 +7,20 @@
 #include "RawMouse.hpp"
 #include "Scheduler.hpp"
 #include "RendererDepthBias.hpp"
+#include "RendererSceneCopy.hpp"
+#include "RendererUpgrades.hpp"
+#include "RendererQuality.hpp"
+#include "RendererPicmip.hpp"
+#include "RendererReflections.hpp"
+#include "RendererMaterials.hpp"
+#include "RendererShadowSampler.hpp"
+#include "RendererShadowSize.hpp"
+#include "RendererShadowSoftness.hpp"
+#include "RendererSunShadow.hpp"
+#include "RendererTextureFilter.hpp"
 #include "RendererArchitecture.hpp"
 #include "FxSpotlight.hpp"
+#include "Remix/Remix.hpp"
 
 extern "C"
 {
@@ -40,6 +52,12 @@ namespace Components
 	constexpr std::uintptr_t R_RecoverLostDevice_EndCall = 0x1400339B7;
 	constexpr std::uintptr_t DB_BeginRecoverLostDevice = 0x14012CF30;
 	constexpr std::uintptr_t DB_EndRecoverLostDevice = 0x14012D1B0;
+
+	// R_RecoverLostDevice's per-image reload ends in Com_Error(ERR_DROP) for
+	// an image without a texture that it cannot load from disk.
+	constexpr std::uintptr_t R_ReloadLostImage_NoFileJump = 0x140037E87;
+	constexpr std::uintptr_t R_ReloadLostImage_NoWayJump = 0x140037EA1;
+	constexpr std::uintptr_t Com_Error = 0x1401F38F0;
 
 	constexpr std::uintptr_t CL_Vid_Restart_f_ShutdownCall = 0x1400FDCCC;
 	constexpr std::uintptr_t CL_Vid_Restart_f_InitRendererCall = 0x1400FDE77;
@@ -79,6 +97,52 @@ namespace Components
 		{ 0x140038F83, 1, 0x200000 },
 	};
 
+	// The skinned cache has a copy of its normals beside it, 8 bytes for each
+	// vertex of 32, one block for each of the two frames in the image's own data.
+	// It has to grow with the cache: past its end lie the renderer's source state
+	// and the worker commands, which a crowd of zombies overwrote.
+	constexpr std::uintptr_t skinnedCacheNormals = 0x148CCCE64;
+	constexpr std::size_t skinnedCacheNormalsSize = 0x480000 / 32 * 8;
+	static const Utils::Hook::LeaSite skinnedCacheNormalsLea = { 0x14001BCEE, Utils::Hook::leaRdx, skinnedCacheNormals };
+
+	// Both frames find their block with index * 9 << 17.
+	static const std::uintptr_t skinnedCacheNormalsShifts[] = { 0x14001BD04, 0x14001BD21 };
+	static const std::uint8_t skinnedCacheNormalsShiftBytes[][4] = { { 0x48, 0xC1, 0xE1, 0x11 }, { 0x48, 0xC1, 0xE0, 0x11 } };
+	constexpr std::uint8_t budgetScaleShift = 2;
+	static_assert(budgetScale == 1 << budgetScaleShift);
+	static_assert(skinnedCacheNormalsSize == 9 << 17);
+
+	static bool RaiseSkinnedCacheNormals()
+	{
+		if (!Utils::Hook::IsLeaIntact(skinnedCacheNormalsLea))
+		{
+			return false;
+		}
+
+		for (std::size_t i = 0; i < std::size(skinnedCacheNormalsShifts); ++i)
+		{
+			if (!Utils::Hook::MatchesBytes(skinnedCacheNormalsShifts[i], skinnedCacheNormalsShiftBytes[i], sizeof(skinnedCacheNormalsShiftBytes[i])))
+			{
+				return false;
+			}
+		}
+
+		auto* const block = Utils::Hook::AllocateDataNear(skinnedCacheNormalsLea.address, 2 * skinnedCacheNormalsSize * budgetScale);
+
+		if (!block || !Utils::Hook::CanLeaReach(skinnedCacheNormalsLea, block))
+		{
+			return false;
+		}
+
+		for (std::size_t i = 0; i < std::size(skinnedCacheNormalsShifts); ++i)
+		{
+			Utils::Hook::Set<std::uint8_t>(skinnedCacheNormalsShifts[i] + 3, skinnedCacheNormalsShiftBytes[i][3] + budgetScaleShift);
+		}
+
+		Utils::Hook::PointLeaAt(skinnedCacheNormalsLea, block);
+		return true;
+	}
+
 	static bool RaiseRenderBudgets()
 	{
 		for (const BudgetSite& site : budgetSites)
@@ -87,6 +151,11 @@ namespace Components
 			{
 				return false;
 			}
+		}
+
+		if (!RaiseSkinnedCacheNormals())
+		{
+			return false;
 		}
 
 		for (const BudgetSite& site : budgetSites)
@@ -100,7 +169,7 @@ namespace Components
 	Dvar::Var Renderer::r_forceTechnique;
 	Dvar::Var Renderer::r_listSamplers;
 
-	static Utils::Hook hooks[5];
+	static Utils::Hook hooks[7];
 
 	void Renderer::BackendFrameHandler()
 	{
@@ -130,6 +199,11 @@ namespace Components
 	void Renderer::OnNextBackendFrame(const std::function<BackendCallback>& callback)
 	{
 		singleBackendFrameSignal.push_back(callback);
+	}
+
+	void Renderer::OnTextureLoaded(const Game::GfxImageLoadDef* loadDef, const Game::GfxImage* image)
+	{
+		RendererReflections::OnTextureLoaded(loadDef, image);
 	}
 
 	void Renderer::OnBackendFrame(const std::function<BackendCallback>& callback)
@@ -277,6 +351,32 @@ namespace Components
 		}
 	}
 
+	// An image a zone names whose file never loaded has no texture before the
+	// device is lost either, and the engine drops with Com_Error when it cannot
+	// reload it. That error leaves R_RecoverLostDevice between
+	// DB_BeginRecoverLostDevice and DB_EndRecoverLostDevice: the database stays
+	// flagged as recovering, the next zone load waits for that flag forever and
+	// the next vid_restart (switching out of full screen) deadlocks on it. The
+	// image stays without a texture, as it was, and recovery runs to its end.
+	static void R_ReloadLostImage_Error_Hk(int, const char* format, const char* name)
+	{
+		static std::mutex reportedMutex;
+		static std::unordered_set<std::string> reported;
+
+		const std::string imageName = name ? name : "";
+
+		{
+			std::lock_guard lock(reportedMutex);
+
+			if (!reported.insert(imageName).second)
+			{
+				return;
+			}
+		}
+
+		Logger::Warning("renderer: {}, it stays without a texture as before the device was lost\n", Utils::String::VA(format, imageName.data()));
+	}
+
 	void Renderer::R_Shutdown_Hk(int destroyWindow)
 	{
 		PreVidRestart();
@@ -304,6 +404,72 @@ namespace Components
 		if (!RendererDepthBias::Install())
 		{
 			Logger::Error("renderer: decal depth-bias calls differ; precise BO3 decal offsets not installed\n");
+		}
+
+		if (!RendererSceneCopy::Install())
+		{
+			Logger::Error("renderer: the draw lists differ; shock waves hide converted water\n");
+		}
+
+		if (!RendererSunShadow::Install())
+		{
+			Logger::Error("renderer: the choice of shadowed lights differs; models lit by the sun flash when no sunlit ground is in view\n");
+		}
+
+		Events::OnDvarInit(RendererUpgrades::Register);
+		Events::OnDvarInit(RendererQuality::Register);
+		OnBackendFrame(RendererQuality::Judge);
+
+		if (!RendererPicmip::Install())
+		{
+			Logger::Error("renderer: the texture size calls differ; the engine picks picmip from the card's own memory\n");
+		}
+
+		if (!RendererShadowSize::Install())
+		{
+			Logger::Error("renderer: the shadow map sizes differ; shadows stay at the original size\n");
+		}
+
+		if (!RendererShadowSoftness::Install())
+		{
+			Logger::Error("renderer: the shadow set-up differs; shadow edges stay as hard as they were\n");
+		}
+
+		if (RendererTextureFilter::Install())
+		{
+			Events::OnDvarInit(RendererTextureFilter::Register);
+			OnBackendFrame(RendererTextureFilter::Watch);
+		}
+		else
+		{
+			Logger::Error("renderer: the texture filter calls differ; floors stay as blurred as r_texFilterAnisoMin says\n");
+		}
+
+		if (!Remix::Remix::IsActive())
+		{
+			OnBackendFrame(RendererShadowSampler::Watch);
+			OnDeviceRecoveryBegin(RendererShadowSampler::Release);
+
+			if (RendererMaterials::Install())
+			{
+				Events::OnDvarInit(RendererMaterials::Register);
+				OnBackendFrame(RendererMaterials::Report);
+				OnBackendFrame(RendererMaterials::PrepareGrain);
+				OnDeviceRecoveryBegin(RendererMaterials::ReleaseGrain);
+			}
+			else
+			{
+				Logger::Error("renderer: the shader calls differ; models and walls keep the engine's materials\n");
+			}
+
+			if (RendererReflections::Install())
+			{
+				OnBackendFrame(RendererReflections::Choose);
+			}
+			else
+			{
+				Logger::Error("renderer: the image upload differs; the reflections of converted maps stay as bright as they came\n");
+			}
 		}
 
 		if (!FxSpotlight::Install())
@@ -334,7 +500,9 @@ namespace Components
 			&& Utils::Hook::BranchesTo(R_RecoverLostDevice_BeginCall, DB_BeginRecoverLostDevice, false)
 			&& Utils::Hook::BranchesTo(R_RecoverLostDevice_EndCall, DB_EndRecoverLostDevice, false)
 			&& Utils::Hook::BranchesTo(CL_Vid_Restart_f_ShutdownCall, R_Shutdown, false)
-			&& Utils::Hook::BranchesTo(CL_Vid_Restart_f_InitRendererCall, CL_InitRenderer, false);
+			&& Utils::Hook::BranchesTo(CL_Vid_Restart_f_InitRendererCall, CL_InitRenderer, false)
+			&& Utils::Hook::BranchesTo(R_ReloadLostImage_NoFileJump, Com_Error, true)
+			&& Utils::Hook::BranchesTo(R_ReloadLostImage_NoWayJump, Com_Error, true);
 
 		if (!isExpected)
 		{
@@ -349,6 +517,8 @@ namespace Components
 		isSeated = hooks[2].Initialize(R_RecoverLostDevice_EndCall, reinterpret_cast<void*>(DB_EndRecoverLostDevice_Hk), HOOK_CALL)->Install()->IsInstalled() && isSeated;
 		isSeated = hooks[3].Initialize(CL_Vid_Restart_f_ShutdownCall, reinterpret_cast<void*>(R_Shutdown_Hk), HOOK_CALL)->Install()->IsInstalled() && isSeated;
 		isSeated = hooks[4].Initialize(CL_Vid_Restart_f_InitRendererCall, reinterpret_cast<void*>(CL_InitRenderer_Hk), HOOK_CALL)->Install()->IsInstalled() && isSeated;
+		isSeated = hooks[5].Initialize(R_ReloadLostImage_NoFileJump, reinterpret_cast<void*>(R_ReloadLostImage_Error_Hk), HOOK_JUMP)->Install()->IsInstalled() && isSeated;
+		isSeated = hooks[6].Initialize(R_ReloadLostImage_NoWayJump, reinterpret_cast<void*>(R_ReloadLostImage_Error_Hk), HOOK_JUMP)->Install()->IsInstalled() && isSeated;
 
 		if (!isSeated)
 		{

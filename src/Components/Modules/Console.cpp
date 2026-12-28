@@ -22,9 +22,11 @@
 
 namespace Components
 {
-	// Everything the console shows also goes to zw3/logs/zw3.log, as it is
-	// printed: each write is flushed, so the file is current even if the
-	// game crashes. The last session's log is kept as zw3.log.previous.
+	// Everything the console shows also goes to zw3/logs/zw3.log. The file
+	// worker writes and flushes each line, so a busy disk does not stall the
+	// frame that printed it; shutdown and the crash handler drain it, so the
+	// file is still current when the game quits or crashes. The last
+	// session's log is kept as zw3.log.previous.
 	namespace
 	{
 		std::mutex consoleLogMutex;
@@ -96,8 +98,11 @@ namespace Components
 				out += *c;
 			}
 
-			std::fwrite(out.data(), 1, out.size(), file);
-			std::fflush(file);
+			Utils::FileWorker::Post([file, out = std::move(out)]
+			{
+				std::fwrite(out.data(), 1, out.size(), file);
+				std::fflush(file);
+			});
 		}
 	}
 

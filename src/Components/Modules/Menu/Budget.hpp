@@ -21,12 +21,13 @@ namespace Components::Menu
     // running the machine out of physical memory makes it page for as long
     // as the menus are up.
     //
-    // A fast file's size on disk is all we know before it is loaded, and it
-    // is compressed, so what it needs is an estimate: a multiple of that
-    // size, with a margin on top for what the load itself and the frames
-    // after it allocate. The multiple is on the safe side of what stock
-    // maps decompress to. The module logs what a load really took so the
-    // estimate can be checked against it.
+    // A fast file says itself how much zone memory it takes, see
+    // FastFiles::ReadZoneMemory (). Of a signed one only the size on disk is
+    // known, and it is compressed, so what it needs is an estimate: a
+    // multiple of that size, on the safe side of what stock maps decompress
+    // to. Both get a margin on top for what the load itself and the frames
+    // after it allocate. The module logs what a load really took so either
+    // can be checked against it.
 
     // What there is room for.
     //
@@ -46,10 +47,16 @@ namespace Components::Menu
       uint32_t entries;
     };
 
-    // Return what a map whose fast file is file_size bytes on disk needs.
+    // Return an estimate of what a fast file of this size on disk takes once
+    // loaded.
+    //
+    uint64_t
+    estimate (uint64_t file_size) noexcept;
+
+    // Return what a map that takes this much once loaded needs.
     //
     requirement
-    require (uint64_t file_size) noexcept;
+    require (uint64_t loaded) noexcept;
 
     // Return why there is no room for a requirement, as a diagnostic
     // fragment naming the first resource that is short and by how much, or

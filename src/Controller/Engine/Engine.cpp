@@ -68,14 +68,13 @@ namespace Controller::Engine
 		return static_cast<float>(Utils::Hook::Get<int>(cls_frametime)) * 0.001f;
 	}
 
-	void NotifyStancePress(int client)
+	void NotifyBinding(int client, int binding)
 	{
-		const int crouch = Game::Key_GetBindingForCmd("togglecrouch");
-		if (crouch != 0)
+		if (binding != 0)
 		{
 			// The engine handles active-session checks and protocol translation.
-			// Only notify: +stance still owns crouch/prone and its release.
-			reinterpret_cast<void(*)(int, int)>(Utils::Hook::Rebase(CL_CheckNotify))(client, crouch);
+			// This only tells scripts about the command, it does not execute it.
+			reinterpret_cast<void(*)(int, int)>(Utils::Hook::Rebase(CL_CheckNotify))(client, binding);
 		}
 	}
 

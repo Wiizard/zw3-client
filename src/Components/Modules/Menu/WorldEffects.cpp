@@ -266,7 +266,11 @@ namespace Components::Menu::WorldEffects
         static_assert(offsetof(vertex_command, viewAxis) == 0x38);
         static_assert(sizeof(vertex_command) == 0x60);
         Bind<void(*)(void*, void*)>(0x14013C3C0)(&command, &vertices);
-        Bind<void(*)(void*)>(0x14013D040)(&vertices);
+        // The renderer hands out no vertex buffer while the device is lost, and
+        // this pass then writes through a pointer it never set. The engine's
+        // worker (0x140046A83) skips it on the same flag, so skip it as well.
+        const auto* const device_lost = Bind<const volatile bool*>(0x148CCA140);
+        if (!*device_lost) Bind<void(*)(void*)>(0x14013D040)(&vertices);
         // Map FX use positional audio even though no player client is active.
         Bind<void(*)(int, int, const float*, const void*, const float*)>(0x140249760)(
             0, 0, view.view.org, view.view.axis, view.viewOffset);

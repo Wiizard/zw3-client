@@ -21,7 +21,7 @@ foreach ($define in $settings.ClCompile.PreprocessorDefinitions.Split(';')) {
     if ($define -and -not $define.Contains('%(')) { $arguments += '/D' + $define }
 }
 $sources = @('tests\ControllerInputTests.cpp', 'src\Controller\Engine\Key.cpp', 'src\Controller\Mapping\Key.cpp',
-    'src\Controller\Mapping\Physical.cpp', 'src\Controller\Aim\Deadzone.cpp', 'src\Controller\Context.cpp')
+    'src\Controller\Mapping\Physical.cpp', 'src\Controller\Mapping\StickLayout.cpp', 'src\Controller\Sample\Axis.cpp', 'src\Controller\Aim\Deadzone.cpp', 'src\Controller\Context.cpp')
 $objects = foreach ($source in $sources) {
     # Engine/Key.cpp and Mapping/Key.cpp need distinct object names.
     $object = Join-Path $output (($source -replace '[\\/.]', '_') + '.obj')

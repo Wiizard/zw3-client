@@ -24,16 +24,23 @@ namespace Components::GSC
 	static const std::uintptr_t parseCalls[] = { 0x14021DD34, 0x14021DF04 };
 	static const std::uintptr_t compileCalls[] = { 0x14021DD9C, 0x14021DF60 };
 
+	// cmp r14d, 1024 before the compiler writes a script's references to other files
+	constexpr std::uintptr_t ScriptCompile_EntryLimit = 0x14021CF7E;
+	static const std::uint8_t entryLimitCheck[] = { 0x41, 0x81, 0xFE, 0x00, 0x04, 0x00, 0x00 };
+
 	constexpr std::uintptr_t Scr_GetEntryNameId = 0x1402249A0;
 	constexpr std::uintptr_t Linker_GetEntryNameIdCall = 0x14021AE81;
 
 	constexpr std::size_t fileNameSize = 64;
 	constexpr std::size_t maxFileDepth = 64;
+	constexpr std::int32_t maxPrecacheEntries = 4096;
 
 	static char fileStack[maxFileDepth][fileNameSize];
 	static std::size_t fileDepth = 0;
 	static bool isParsing = false;
 	static unsigned int lastEntryName = 0;
+	static std::uint64_t precacheEntries[maxPrecacheEntries];
+	static bool isEntryLimitRaised = false;
 
 	static Utils::Hook parseHooks[std::size(parseCalls)];
 	static Utils::Hook compileHooks[std::size(compileCalls)];
@@ -57,6 +64,13 @@ namespace Components::GSC
 
 		++fileDepth;
 		lastEntryName = 0;
+
+		// Every nested script gets the same array and appends at entriesCount. The engine's own
+		// holds 1024 entries on the stack, which the zombie scripts outgrew.
+		if (isEntryLimitRaised && entries)
+		{
+			entries = precacheEntries;
+		}
 
 		reinterpret_cast<void(*)(void*, unsigned int, unsigned int, unsigned int, void*, int)>(Utils::Hook::Rebase(ScriptCompile))(root, filePosId, fileCountId, scriptId, entries, entriesCount);
 
@@ -418,6 +432,16 @@ namespace Components::GSC
 		for (Utils::Hook* const hook : hooks)
 		{
 			hook->Quick();
+		}
+
+		if (Utils::Hook::MatchesBytes(ScriptCompile_EntryLimit, entryLimitCheck, sizeof(entryLimitCheck)))
+		{
+			Utils::Hook::Set<std::int32_t>(ScriptCompile_EntryLimit + 3, maxPrecacheEntries);
+			isEntryLimitRaised = true;
+		}
+		else
+		{
+			Logger::Error("scripterror: the script reference check does not read as expected, its limit stays at 1024\n");
 		}
 	}
 }

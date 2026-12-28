@@ -69,6 +69,18 @@ namespace Components
 		Game::CL_MouseEvent(position.x, position.y, 0, 0);
 	}
 
+	static bool MoveGameMouse(const POINT& position, int dx, int dy)
+	{
+		// A resting mouse must not take the menu focus from the controller. Moving
+		// the mouse ends the use of the controller before this is called.
+		if (Gamepad::IsInUse() && Game::Key_IsCatcherActive(0, Game::KEYCATCH_UI))
+		{
+			return false;
+		}
+
+		return Game::CL_MouseEvent(position.x, position.y, dx, dy);
+	}
+
 	void rawMouseValue_t::ResetDelta()
 	{
 		this->previous = this->current;
@@ -405,7 +417,7 @@ namespace Components
 
 		Gamepad::OnMouseMove(point.x, point.y, dx, dy);
 
-		if (!Game::CL_MouseEvent(point.x, point.y, dx, dy))
+		if (!MoveGameMouse(point, dx, dy))
 		{
 			ReleaseMouseCursor();
 			return;
@@ -632,7 +644,7 @@ namespace Components
 
 		Gamepad::OnMouseMove(current.x, current.y, dx, dy);
 
-		const auto shouldRecenter = Game::CL_MouseEvent(current.x, current.y, dx, dy);
+		const auto shouldRecenter = MoveGameMouse(current, dx, dy);
 
 		if (shouldRecenter && (dx || dy))
 		{

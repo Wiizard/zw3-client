@@ -705,7 +705,7 @@ namespace Components
 			}
 			else if (isHosting)
 			{
-				static constexpr const char* zombieModeNames[] = { "Normal", "Classic", "Hardcore" };
+				static constexpr const char* zombieModeNames[] = { "Normal", "Classic", "Hardcore", "Dead Ops Arcade" };
 
 				const int zombieMode = Dvar::Var("zombiemode").Get<int>();
 				const char* zombieModeName = "Normal";
@@ -742,7 +742,7 @@ namespace Components
 			}
 			else
 			{
-				static constexpr const char* zombieModeNames[] = { "Normal", "Classic", "Hardcore" };
+				static constexpr const char* zombieModeNames[] = { "Normal", "Classic", "Hardcore", "Dead Ops Arcade" };
 
 				const int zombieMode = Dvar::Var("zombiemode").Get<int>();
 				const char* zombieModeName = "Normal";

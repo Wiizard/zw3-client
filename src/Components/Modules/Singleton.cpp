@@ -35,6 +35,18 @@ namespace Components
 		mutex = CreateMutexA(nullptr, FALSE, "zw3_mutex");
 		isFirstInstance = mutex != nullptr && GetLastError() != ERROR_ALREADY_EXISTS;
 
+		// An instance that was just closed or killed keeps the mutex for a few seconds while
+		// the graphics driver tears it down (with RTX Remix more than two). Restarting then
+		// asked "start another instance?", and a yes ran two renderers on the GPU at once.
+		// Give a leaving instance that time before treating this one as the second.
+		for (int i = 0; i < 40 && !isFirstInstance && mutex; ++i)
+		{
+			CloseHandle(mutex);
+			Sleep(200);
+			mutex = CreateMutexA(nullptr, FALSE, "zw3_mutex");
+			isFirstInstance = mutex != nullptr && GetLastError() != ERROR_ALREADY_EXISTS;
+		}
+
 		if (isFirstInstance || ConnectProtocol::Used())
 		{
 			return;

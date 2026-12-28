@@ -47,6 +47,9 @@ namespace Components
 
 	constexpr std::uint32_t insertPointerMarker = 0xFFFFFFFE;
 
+	// Saving keeps pointers into the buffer, so it must never grow: zw3.ff alone is 233 MB unpacked
+	constexpr std::size_t zoneBufferSize = 0x20000000;
+
 	static Utils::Hook loadTextureHook;
 
 	AssertSize(Game::X86::XFile, 40);
@@ -57,7 +60,7 @@ namespace Components
 	ZoneBuilder::Zone::Zone(const std::string& name, const std::string& sourceName, const std::string& destinationPath) :
 		indexStart(0),
 		externalSize(0),
-		buffer(0xC800000),
+		buffer(zoneBufferSize),
 		zoneName(name),
 		destination(destinationPath),
 		dataMap("zone_source/" + sourceName + ".csv"),

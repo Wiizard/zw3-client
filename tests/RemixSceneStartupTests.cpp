@@ -32,19 +32,26 @@ int main()
 
 		SceneWarmup warmup;
 		require(warmup.Opacity(0) == 0, "The main menu was covered");
-		warmup.ObserveScene(123, 100);
-		require(warmup.Opacity(100) == 1, "The first scene was exposed before settling");
-		warmup.ObserveScene(123, 5000);
-		require(warmup.Opacity(5000) == 1, "A slow first frame bypassed the minimum rendered frame count");
-		for (int frame = 0; frame < 6; ++frame) warmup.ObserveScene(123, 5000);
-		require(warmup.Opacity(5000) == 1 && warmup.Opacity(5125) == 0.5f && warmup.Opacity(5250) == 0,
+		warmup.BeginWorld(123, 100);
+		require(warmup.Opacity(100) == 1, "The first scene was exposed before it was drawn");
+		warmup.ObserveFrame(900);
+		for (int frame = 0; frame < 10; ++frame) warmup.ObserveFrame(2300);
+		require(warmup.Opacity(2400) == 1, "Elapsed time bypassed the minimum rendered frame count");
+		warmup.ObserveFrame(2399);
+		require(warmup.Opacity(2400) == 1, "The frame count bypassed the minimum time after the first frame");
+		require(warmup.ObserveFrame(2400), "The scene did not become ready");
+		warmup.BeginWorld(123, 2450);
+		require(warmup.Opacity(2400) == 1 && warmup.Opacity(2525) == 0.5f && warmup.Opacity(2650) == 0,
 			"The scene did not fade in after rendering behind the cover");
-		warmup.ObserveScene(456, 6000);
+		warmup.BeginWorld(456, 6000);
 		require(warmup.Opacity(6000) == 1, "A map change reused the previous scene's warmup");
 		warmup.Reset();
 		require(warmup.Opacity(6000) == 0, "Disconnect or device reset left the menu covered");
-		warmup.ObserveScene(456, 7000);
+		warmup.BeginWorld(456, 7000);
 		require(warmup.Opacity(7000) == 1, "Reloading the same map after disconnect skipped warmup");
+		require(warmup.Opacity(10000) == 0, "A missing scene left the game permanently covered");
+		warmup.ObserveFrame(10500);
+		require(warmup.Opacity(10500) == 0, "A late scene covered the game again after the timeout");
 		std::cout << "Remix water classification and scene warmup tests passed\n";
 		return 0;
 	}

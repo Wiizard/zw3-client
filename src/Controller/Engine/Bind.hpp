@@ -20,7 +20,8 @@ namespace Controller::Engine
 
 		void NoteManualRebind();
 
-		static std::size_t CommandKeys(int client, bool isControllerInUse, const char* command, int (&keys)[2]);
+		std::size_t CommandKeys(int client, bool isControllerInUse, const char* command, int (&keys)[2]) const;
+		static std::size_t BoundKeys(int client, bool isControllerInUse, const char* command, int (&keys)[2]);
 
 	private:
 		void InstallConfiguredLayout(bool shouldKeepConfigBindings);

@@ -363,6 +363,8 @@ namespace Components::Remix::Iw4
 	inline constexpr std::uintptr_t aabbTreeSModelCount = 0x22;
 	inline constexpr std::uintptr_t aabbTreeSModelIndexes = 0x28;
 	inline constexpr std::uintptr_t cellForPointFunction = 0x140027780;
+	inline constexpr std::uintptr_t queueWorldCellFunction = 0x14002B180;
+	inline constexpr std::uintptr_t visibleWorldCells = 0x1493C9438;
 	inline constexpr std::uintptr_t worldSkyCount = 0x1C;
 	inline constexpr std::uintptr_t worldLastSunPrimaryLightIndex = 0x28;
 	inline constexpr std::uintptr_t worldPrimaryLightCount = 0x2C;

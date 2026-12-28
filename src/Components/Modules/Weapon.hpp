@@ -14,6 +14,14 @@ namespace Components
 
 		static bool IsLimitRaised();
 
+		// Whether the hands show the melee weapon of a strike instead of the gun.
+		static bool IsMeleeWeaponShown();
+
+		static int GetChargeLevelTime(const Game::playerState_s& ps);
+
+		// Whether this client's player holds the trigger of a charge shot weapon.
+		static bool IsTriggerHeld();
+
 		static Game::WeaponFullDef* ParseWeaponFile(const char* name);
 
 	private:

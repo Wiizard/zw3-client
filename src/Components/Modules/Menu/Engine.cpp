@@ -54,6 +54,11 @@ namespace Components::Menu::Engine
 		return FastFiles::FindZoneFile(name);
 	}
 
+	std::optional<std::uint64_t> ZoneMemory(const std::filesystem::path& file)
+	{
+		return FastFiles::ReadZoneMemory(file);
+	}
+
 	std::vector<std::string> LoadedNames(Game::XAssetType type)
 	{
 		struct Context { Game::XAssetType type; std::vector<std::string> names; } context{type, {}};

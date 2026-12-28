@@ -9,6 +9,7 @@
 #include "Modules/CollmapCollision.hpp"
 #include "Modules/CrateCollision.hpp"
 #include "Modules/ZombieCollision.hpp"
+#include "Modules/StaticModelResize.hpp"
 #include "Modules/BotAI/BotAI.hpp"
 #include "Modules/Bots.hpp"
 #include "Modules/Console.hpp"
@@ -68,9 +69,11 @@
 #include "Modules/PlayerMovement.hpp"
 #include "Modules/PlayerName.hpp"
 #include "Modules/Playlist.hpp"
+#include "Modules/PostFx.hpp"
 #include "Modules/QuickPatch.hpp"
 #include "Modules/RawFiles.hpp"
 #include "Modules/RawMouse.hpp"
+#include "Modules/ReviveFx.hpp"
 #include "Modules/RCon.hpp"
 #include "Modules/Renderer.hpp"
 #include "Modules/Rumble.hpp"
@@ -90,6 +93,7 @@
 #include "Modules/StructuredData.hpp"
 #include "Modules/Theatre.hpp"
 #include "Modules/Toast.hpp"
+#include "Modules/TopDown.hpp"
 #include "Modules/Leaderboard.hpp"
 #include "Modules/UPnP.hpp"
 #include "Modules/ZW3Changelog.hpp"
@@ -203,12 +207,14 @@ namespace Components
 		Register(new CrateCollision());
 		Register(new CollmapCollision());
 		Register(new ZombieCollision());
+		Register(new StaticModelResize());
 		Register(new ClipDebug());
 		Register(new Discovery());
 		Register(new Elevators());
 		Register(new EntityHealthbar());
 		Register(new DamageFeedback());
 		Register(new Lean());
+		Register(new TopDown());
 		Register(new HudParallax());
 		Register(new UiScaling());
 		Register(new Materials());
@@ -217,6 +223,8 @@ namespace Components
 		Register(new Window());
 		Register(new RawMouse());
 		Register(new Renderer());
+		Register(new PostFx());
+		Register(new ReviveFx());
 		Register(new Menu::Backdrop());
 		Register(new Menu::Actors());
 		Register(new SlowMotion());

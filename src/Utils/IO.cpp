@@ -124,3 +124,93 @@ namespace Utils::IO
 		return files;
 	}
 }
+
+namespace Utils::FileWorker
+{
+	namespace
+	{
+		std::mutex mutex;
+		std::condition_variable wake;
+		std::condition_variable idle;
+		std::deque<std::function<void()>> tasks;
+		std::uint64_t posted = 0;
+		std::uint64_t finished = 0;
+		std::atomic<DWORD> workerThreadId = 0;
+		std::once_flag startOnce;
+
+		void Run()
+		{
+			workerThreadId = GetCurrentThreadId();
+
+			for (;;)
+			{
+				std::function<void()> task;
+
+				{
+					std::unique_lock lock(mutex);
+					wake.wait(lock, [] { return !tasks.empty(); });
+					task = std::move(tasks.front());
+					tasks.pop_front();
+				}
+
+				try
+				{
+					task();
+				}
+				catch (...)
+				{
+				}
+
+				{
+					std::lock_guard lock(mutex);
+					++finished;
+				}
+
+				idle.notify_all();
+			}
+		}
+
+		void Start()
+		{
+			std::call_once(startOnce, []
+			{
+				// Detached: at exit the process ends the thread; Drain on shutdown and in the
+				// crash handler writes out what is still queued before that.
+				std::thread(Run).detach();
+			});
+		}
+	}
+
+	void Post(std::function<void()> task)
+	{
+		Start();
+
+		{
+			std::lock_guard lock(mutex);
+			tasks.push_back(std::move(task));
+			++posted;
+		}
+
+		wake.notify_one();
+	}
+
+	bool Drain(const std::chrono::milliseconds timeout)
+	{
+		if (GetCurrentThreadId() == workerThreadId.load())
+		{
+			return true;
+		}
+
+		std::unique_lock lock(mutex);
+		const auto target = posted;
+		const auto isDone = [target] { return finished >= target; };
+
+		if (timeout == std::chrono::milliseconds::max())
+		{
+			idle.wait(lock, isDone);
+			return true;
+		}
+
+		return idle.wait_for(lock, timeout, isDone);
+	}
+}

@@ -352,14 +352,16 @@ namespace Components
 			const auto& cent = entities[i];
 			const auto& es = cent.nextState;
 
-			if (!cent.nextValid || !es.solid || es.solid == brushSolid || (es.eType != Game::ET_GENERAL && es.eType != Game::ET_SCRIPTMOVER))
+			if (!(cent.flags & Game::CENT_NEXT_VALID) || !es.solid || es.solid == brushSolid || (es.eType != Game::ET_GENERAL && es.eType != Game::ET_SCRIPTMOVER))
 			{
 				continue;
 			}
 
 			const auto box = DecodeSolid(es.solid);
 
-			if (box.halfSize[0] >= minPushHalfSize)
+			// The box of a model that collides with its collmap only bounds it: a player inside it can
+			// stand in free space (in TranZit's bus), and the server pushes nobody out of it.
+			if (box.halfSize[0] >= minPushHalfSize && !CollmapCollision::ClientCollmapModel(&cent))
 			{
 				PushOut(pm->ps, pm->bounds, cent.pose.origin, &box);
 			}

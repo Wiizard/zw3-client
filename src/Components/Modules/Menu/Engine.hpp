@@ -133,6 +133,7 @@ namespace Components::Menu::Engine
 
 	void Initialize();
 	std::optional<std::filesystem::path> ZoneFile(const std::string& name);
+	std::optional<std::uint64_t> ZoneMemory(const std::filesystem::path& file);
 	std::vector<std::string> LoadedNames(Game::XAssetType type);
 	void LoadMap(Game::XZoneInfo* zones, unsigned int count, int sync);
 

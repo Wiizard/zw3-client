@@ -17,6 +17,44 @@ namespace Components
 		return gameModelsReallocated && cachedModelsReallocated;
 	}
 
+	struct EntityModelField
+	{
+		std::uintptr_t field;
+		std::uint32_t offset;
+		std::uint32_t bits;
+	};
+
+	// Where the entity types that show a model send its number. A script_model kept 9 bits, so
+	// model 526 (Rust's M1014) arrived as 14, the crashed Pave Low.
+	static const EntityModelField entityModelFields[] =
+	{
+		{ 0x140394A68, 88, 9 },    // ET_SCRIPTMOVER: lerp.u.scriptMover.xModelIndex
+		{ 0x140391B90, 144, 10 },  // ET_GENERAL: index
+		{ 0x140391000, 144, 10 },  // ET_MG42: index
+		{ 0x1403904A8, 144, 10 },  // ET_HELICOPTER: index
+		{ 0x140390820, 144, 10 },  // ET_PLANE: index
+		{ 0x140393430, 144, 10 },  // ET_VEHICLE: index
+	};
+
+	void ModelCache::WidenEntityModelFields()
+	{
+		constexpr auto newBitLength = static_cast<std::uint32_t>(std::bit_width(static_cast<unsigned int>(G_MODELINDEX_LIMIT - 1)));
+
+		for (const EntityModelField& field : entityModelFields)
+		{
+			if (Utils::Hook::Get<std::uint32_t>(field.field + 8) != field.offset || Utils::Hook::Get<std::uint32_t>(field.field + 16) != field.bits)
+			{
+				Logger::Error("modelcache: the net field at 0x{:X} does not read as expected, so entities show a wrong model past 511\n", field.field);
+				return;
+			}
+		}
+
+		for (const EntityModelField& field : entityModelFields)
+		{
+			Utils::Hook::Set<std::uint32_t>(field.field + 16, newBitLength);
+		}
+	}
+
 	void ModelCache::WidenModelIndexFields()
 	{
 		constexpr int oldBitLength = std::bit_width(static_cast<unsigned int>(BASE_GMODEL_COUNT - 1));
@@ -109,7 +147,7 @@ namespace Components
 
 	static Utils::Hook clearCgsHook;
 
-	static bool TryEncodeOperand(const ModelArraySite& site, Game::XModel** models, std::int32_t& operand)
+	static bool TryEncodeOperand(const ModelArraySite& site, Game::XModel** models, int modelCount, std::int32_t& operand)
 	{
 		const auto nextInstruction = static_cast<std::int64_t>(Utils::Hook::Rebase(site.address) + site.length);
 		const auto modelsAddress = reinterpret_cast<std::int64_t>(models);
@@ -127,7 +165,7 @@ namespace Components
 			encoded = reinterpret_cast<std::int64_t>(&models[1]) - nextInstruction;
 			break;
 		case ModelArraySiteKind::ModelsEnd:
-			encoded = reinterpret_cast<std::int64_t>(&models[ModelCache::BASE_GMODEL_COUNT]) - nextInstruction;
+			encoded = reinterpret_cast<std::int64_t>(&models[modelCount]) - nextInstruction;
 			break;
 		case ModelArraySiteKind::ArrayFromImage:
 			encoded = modelsAddress - static_cast<std::int64_t>(Utils::Hook::Rebase(imageBase));
@@ -177,11 +215,15 @@ namespace Components
 			return;
 		}
 
+		// CG_RegisterGraphics loads every model the server has named. Without the raised names it
+		// must stop at 511: the configstrings behind those belong to something else.
+		const int registeredModels = ConfigStrings::HasClientModelStrings() ? SERVER_MODEL_LIMIT : BASE_GMODEL_COUNT;
+
 		std::int32_t operands[std::size(gameModelsSites)]{};
 
 		for (std::size_t i = 0; i < std::size(gameModelsSites); ++i)
 		{
-			if (!TryEncodeOperand(gameModelsSites[i], gameModels, operands[i]))
+			if (!TryEncodeOperand(gameModelsSites[i], gameModels, registeredModels, operands[i]))
 			{
 				VirtualFree(gameModels, 0, MEM_RELEASE);
 				Logger::Error("modelcache: the new gameModels is out of reach of 0x{:X}, not moved, so a model past 511 reads out of bounds\n", gameModelsSites[i].address);
@@ -267,7 +309,7 @@ namespace Components
 
 		for (std::size_t i = 0; i < std::size(cachedModelsSites); ++i)
 		{
-			if (!TryEncodeOperand(cachedModelsSites[i], cachedModels, operands[i]))
+			if (!TryEncodeOperand(cachedModelsSites[i], cachedModels, SERVER_MODEL_LIMIT, operands[i]))
 			{
 				VirtualFree(cachedModels, 0, MEM_RELEASE);
 				Logger::Error("modelcache: the new cached_models is out of reach of 0x{:X}, so the server keeps 512 models\n", cachedModelsSites[i].address);
@@ -301,6 +343,7 @@ namespace Components
 		}
 
 		WidenModelIndexFields();
+		WidenEntityModelFields();
 		RelocateGameModels();
 		RelocateCachedModels();
 	}

@@ -5,9 +5,10 @@
 
 namespace Components::Menu::BackdropData
 {
-	inline constexpr array<string_view, 5> default_backdrop_maps{
+	inline constexpr array<string_view, 8> default_backdrop_maps{
 		"mp_zombie_theater", "mp_zombie_pentagon", "mp_factory_sh",
-		"mp_zombie_nuked", "mp_zombie_diner"
+		"mp_zombie_nuked", "mp_zombie_diner", "mp_zombie_highrise",
+		"mp_zombie_transit", "mp_zombie_tomb"
 	};
 
 	struct lobby_selection

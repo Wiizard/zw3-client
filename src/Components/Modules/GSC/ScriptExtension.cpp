@@ -264,6 +264,23 @@ namespace Components::GSC
 		{
 			ReleaseServerClone(entNum);
 		}
+
+		// a deleted entity's number goes to the next one, which must not come up in its size
+		std::vector<int> deletedEntities;
+
+		for (const auto& [entNum, record] : serverClones)
+		{
+			if (!Game::g_entities[entNum].r.isInUse)
+			{
+				deletedEntities.push_back(entNum);
+			}
+		}
+
+		for (const auto entNum : deletedEntities)
+		{
+			ReleaseServerClone(entNum);
+			Game::SV_GameSendServerCommand(-1, Game::SV_CMD_RELIABLE, Utils::String::Format("{:c} resetModel {} 0 0", resizeServerCommand, entNum));
+		}
 	}
 
 	static void ClearServerClones()

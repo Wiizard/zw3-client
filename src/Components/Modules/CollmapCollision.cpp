@@ -1,5 +1,7 @@
 #include "STDInclude.hpp"
 
+#include <numbers>
+
 #include "CollmapCollision.hpp"
 #include "CollmapGeometry.hpp"
 #include "ClipMap.hpp"
@@ -23,6 +25,37 @@ namespace Components
 	constexpr std::uintptr_t G_EntLinkTo = 0x14018A150;
 	constexpr std::uintptr_t G_EntUnlink = 0x14018A270;
 	constexpr std::uintptr_t G_TraceCapsule = 0x14019F560;
+	constexpr std::uintptr_t AnglesToAxis = 0x14027E1F0;
+
+	// gentity_s::tagInfo, the link to the parent: the axis and then the origin of the
+	// entity in the frame of the parent's tag.
+	constexpr std::ptrdiff_t entityTagInfo = 0x228;
+	constexpr std::ptrdiff_t tagInfoAxis = 0x18;
+	constexpr std::ptrdiff_t tagInfoOrigin = 0x3C;
+	// Writes the link into the entity's state for the clients. The engine does not do it in every server frame.
+	constexpr std::uintptr_t G_UpdateLinkedEntityState = 0x14019FF40;
+
+	// The client's bounds of an entity, for its sector tree, its movement traces and its bullet traces.
+	constexpr std::uintptr_t CG_GetEntityBounds = 0x1400C9E20;
+	constexpr std::uintptr_t CG_GetEntityBoundsCalls[] = { 0x1400C9C73, 0x1400CA032, 0x1400CA54D };
+
+	// Carries the client's predicted position along with the mover the player stands on.
+	constexpr std::uintptr_t CG_AdjustPositionForMover = 0x1400D30E0;
+	constexpr std::uintptr_t CG_AdjustPositionForMoverCalls[] = { 0x1400E2562, 0x1400E2676 };
+	constexpr std::uintptr_t BG_EvaluateTrajectory = 0x140089D50;
+	constexpr int lastMoverNumber = 2045;
+
+	// Places a linked entity on the client: the offset in its trajectories' trDelta, in the parent's frame.
+	constexpr std::uintptr_t CG_CalcLinkedEntityPose = 0x1400D3A60;
+	constexpr std::uintptr_t CG_CalcLinkedEntityPoseCall = 0x1400D2C64;
+	// entityState_s: the number of the parent plus one.
+	constexpr std::ptrdiff_t linkedParentNumber = 0xE0;
+	constexpr int EF_TELEPORT_BIT = 1 << 1;
+
+	// The server's push of one entity out of a mover's way or along with it, and its test of a place.
+	constexpr std::uintptr_t G_TryPushingEntity = 0x140176EF0;
+	constexpr std::uintptr_t G_TryPushingEntityCall = 0x14017688F;
+	constexpr std::uintptr_t G_TestEntityPosition = 0x140176E10;
 
 	constexpr std::uintptr_t cached_models = 0x1419F2FC0;
 	constexpr std::uintptr_t cgs_gameModels = 0x1405876A0;
@@ -37,8 +70,6 @@ namespace Components
 	constexpr char modelTypeModel = 0;
 	constexpr char modelTypeBrush = 4;
 	constexpr int brushSolid = 0xFFFFFF;
-
-	constexpr float maxClientRadius = 222.0f;
 
 	constexpr unsigned int maxNetworkedSubModel = 1023;
 
@@ -103,6 +134,10 @@ namespace Components
 
 	static void(*linkEntity)(Game::gentity_s*) = nullptr;
 	static Utils::Hook linkEntityHook;
+	static Utils::Hook entityBoundsHooks[std::size(CG_GetEntityBoundsCalls)];
+	static Utils::Hook adjustPositionHooks[std::size(CG_AdjustPositionForMoverCalls)];
+	static Utils::Hook tryPushingEntityHook;
+	static Utils::Hook linkedEntityPoseHook;
 
 	static const Game::XModel* GetServerModel(const unsigned int index)
 	{
@@ -161,6 +196,284 @@ namespace Components
 
 		const int index = es.eType == Game::ET_SCRIPTMOVER ? es.lerp.u.scriptMover.xModelIndex : es.index;
 		return index > 0 ? FindCollmap(GetClientModel(static_cast<unsigned int>(index))) : nullptr;
+	}
+
+	// entityState_s::solid holds 254 units at most, and the client culls by the box it decodes from it:
+	// a larger model (TranZit's bus reaches 449 units) would only be solid near its origin.
+	static void CG_GetEntityBounds_Hk(const Game::centity_s* cent, Game::Bounds* bounds, Game::Bounds* absBounds)
+	{
+		reinterpret_cast<decltype(&CG_GetEntityBounds_Hk)>(Utils::Hook::Rebase(CG_GetEntityBounds))(cent, bounds, absBounds);
+
+		if (const auto* const collmap = FindForClient(cent))
+		{
+			for (auto& halfSize : absBounds->halfSize)
+			{
+				halfSize = std::max(halfSize, collmap->radius);
+			}
+		}
+	}
+
+	// Forward, left and up.
+	static void AxisFromAngles(const float* angles, float (&axis)[3][3])
+	{
+		constexpr float degreesToRadians = std::numbers::pi_v<float> / 180.0f;
+		const float sp = std::sin(angles[0] * degreesToRadians), cp = std::cos(angles[0] * degreesToRadians);
+		const float sy = std::sin(angles[1] * degreesToRadians), cy = std::cos(angles[1] * degreesToRadians);
+		const float sr = std::sin(angles[2] * degreesToRadians), cr = std::cos(angles[2] * degreesToRadians);
+
+		axis[0][0] = cp * cy;
+		axis[0][1] = cp * sy;
+		axis[0][2] = -sp;
+		axis[1][0] = sr * sp * cy - cr * sy;
+		axis[1][1] = sr * sp * sy + cr * cy;
+		axis[1][2] = sr * cp;
+		axis[2][0] = cr * sp * cy + sr * sy;
+		axis[2][1] = cr * sp * sy - sr * cy;
+		axis[2][2] = cr * cp;
+	}
+
+	// Where an offset from a mover points after the mover turned.
+	static void TurnOffset(const float* offset, const float* fromAngles, const float* toAngles, float* out)
+	{
+		float from[3][3], to[3][3];
+		AxisFromAngles(fromAngles, from);
+		AxisFromAngles(toAngles, to);
+
+		out[0] = out[1] = out[2] = 0.0f;
+
+		for (int i = 0; i < 3; ++i)
+		{
+			const float along = offset[0] * from[i][0] + offset[1] * from[i][1] + offset[2] * from[i][2];
+
+			for (int j = 0; j < 3; ++j)
+			{
+				out[j] += along * to[i][j];
+			}
+		}
+	}
+
+	// Where the client drew a mover in its last frames.
+	struct MoverPose
+	{
+		int number;
+		int time;
+		float origin[3];
+		float angles[3];
+	};
+
+	static MoverPose moverPoses[16];
+	static std::size_t nextMoverPose;
+
+	// The engine adds the mover's way to the predicted position but not its turn: on a turning bus the
+	// prediction missed by the arc the player rode, several units in every snapshot.
+	// It is called twice a frame: from the snapshot to the frame's time, in place, and from there back to
+	// the last frame, to compare the prediction with the last one. A mover that began a new leg since the last
+	// frame can not be evaluated at that time any more, so its pose of that frame is remembered.
+	static void CG_AdjustPositionForMover_Hk(const int localClientNum, const float* in, const int moverNum, const int fromTime, const int toTime, float* out, float* outDeltaAngles)
+	{
+		const float position[3] = { in[0], in[1], in[2] };
+		const bool isFromSnapshot = in == out;
+
+		reinterpret_cast<decltype(&CG_AdjustPositionForMover_Hk)>(Utils::Hook::Rebase(CG_AdjustPositionForMover))(localClientNum, in, moverNum, fromTime, toTime, out, outDeltaAngles);
+
+		if (moverNum <= 0 || moverNum > lastMoverNumber)
+		{
+			return;
+		}
+
+		const auto& mover = reinterpret_cast<const Game::centity_s*>(Utils::Hook::Rebase(cg_entities))[moverNum];
+
+		if (mover.nextState.eType != Game::ET_SCRIPTMOVER || !FindForClient(&mover))
+		{
+			return;
+		}
+
+		const auto evaluate = reinterpret_cast<void(*)(const Game::trajectory_t*, int, float*)>(Utils::Hook::Rebase(BG_EvaluateTrajectory));
+
+		MoverPose from{}, to{ moverNum, toTime };
+		evaluate(isFromSnapshot ? &mover.nextState.lerp.pos : &mover.prevState.pos, fromTime, from.origin);
+		evaluate(isFromSnapshot ? &mover.nextState.lerp.apos : &mover.prevState.apos, fromTime, from.angles);
+		evaluate(&mover.prevState.pos, toTime, to.origin);
+		evaluate(&mover.prevState.apos, toTime, to.angles);
+
+		if (isFromSnapshot)
+		{
+			moverPoses[nextMoverPose++ % std::size(moverPoses)] = to;
+		}
+		else if (const auto pose = std::ranges::find_if(moverPoses, [&](const MoverPose& p) { return p.number == moverNum && p.time == toTime; }); pose != std::end(moverPoses))
+		{
+			to = *pose;
+		}
+
+		const float offset[3] = { position[0] - from.origin[0], position[1] - from.origin[1], position[2] - from.origin[2] };
+		float turned[3];
+		TurnOffset(offset, from.angles, to.angles, turned);
+
+		for (int i = 0; i < 3; ++i)
+		{
+			out[i] = to.origin[i] + turned[i];
+		}
+
+		// The server turned the player's view with the mover up to the snapshot. The engine takes back one
+		// frame's turn, whatever time lies between the snapshot and the frame: the view shook in every turn.
+		if (isFromSnapshot)
+		{
+			auto* const ps = reinterpret_cast<Game::playerState_s*>(reinterpret_cast<char*>(out) - offsetof(Game::playerState_s, origin));
+			ps->delta_angles[1] += std::remainder(to.angles[1] - from.angles[1], 360.0f);
+		}
+		else if (outDeltaAngles)
+		{
+			outDeltaAngles[0] = outDeltaAngles[1] = outDeltaAngles[2] = 0.0f;
+		}
+	}
+
+	// The way of a linked entity in its parent's frame, as the client draws it: origin and angles.
+	struct LinkedWay
+	{
+		int parent;
+		int eFlags;
+		int frameTime;
+		int changeTime;
+		int duration;
+		float from[6];
+		float to[6];
+	};
+
+	static LinkedWay linkedWays[2048];
+
+	// The engine takes the link offset of the newest snapshot as it is, for its own links never change theirs.
+	// An entity moved by setLinkOffset (a zombie walking in TranZit's bus) went in steps: here it glides from
+	// where it is drawn to its new offset, for as long as the last change lasted. Not from snapshot to snapshot,
+	// because a new offset does not come with every one.
+	static void CG_CalcLinkedEntityPose_Hk(const int localClientNum, const int entityNum)
+	{
+		const auto calculate = reinterpret_cast<decltype(&CG_CalcLinkedEntityPose_Hk)>(Utils::Hook::Rebase(CG_CalcLinkedEntityPose));
+
+		if (entityNum < 0 || static_cast<std::size_t>(entityNum) >= std::size(linkedWays))
+		{
+			calculate(localClientNum, entityNum);
+			return;
+		}
+
+		// A longer way in one change is another link, not a move.
+		constexpr float maxStep = 64.0f;
+		constexpr int minDuration = 50, usualDuration = 100, maxDuration = 200;
+
+		auto& cent = reinterpret_cast<Game::centity_s*>(Utils::Hook::Rebase(cg_entities))[entityNum];
+		auto& pos = cent.nextState.lerp.pos;
+		auto& apos = cent.nextState.lerp.apos;
+		auto& way = linkedWays[entityNum];
+		const int parent = *reinterpret_cast<const std::int16_t*>(reinterpret_cast<const char*>(&cent.nextState) + linkedParentNumber);
+		const int eFlags = cent.nextState.lerp.eFlags & EF_TELEPORT_BIT;
+		const int now = Game::Sys_Milliseconds();
+
+		float offset[6];
+		std::memcpy(offset, pos.trDelta, sizeof(pos.trDelta));
+		std::memcpy(offset + 3, apos.trDelta, sizeof(apos.trDelta));
+
+		float drawn[6];
+		const float done = way.duration > 0 ? std::clamp(static_cast<float>(now - way.changeTime) / static_cast<float>(way.duration), 0.0f, 1.0f) : 1.0f;
+
+		for (int i = 0; i < 6; ++i)
+		{
+			const float step = way.to[i] - way.from[i];
+			drawn[i] = way.from[i] + (i < 3 ? step : std::remainder(step, 360.0f)) * done;
+		}
+
+		const float step[3] = { offset[0] - drawn[0], offset[1] - drawn[1], offset[2] - drawn[2] };
+		const bool isSameLink = way.parent == parent && way.eFlags == eFlags && now - way.frameTime < 250
+			&& step[0] * step[0] + step[1] * step[1] + step[2] * step[2] < maxStep * maxStep;
+
+		way.frameTime = now;
+
+		if (!isSameLink)
+		{
+			way.parent = parent;
+			way.eFlags = eFlags;
+			way.changeTime = now;
+			way.duration = 0;
+			std::memcpy(way.from, offset, sizeof(offset));
+			std::memcpy(way.to, offset, sizeof(offset));
+			std::memcpy(drawn, offset, sizeof(offset));
+		}
+		else if (std::memcmp(way.to, offset, sizeof(offset)) != 0)
+		{
+			const int last = now - way.changeTime;
+			way.duration = last > maxDuration ? usualDuration : std::max(last, minDuration);
+			way.changeTime = now;
+			std::memcpy(way.from, drawn, sizeof(drawn));
+			std::memcpy(way.to, offset, sizeof(offset));
+		}
+
+		std::memcpy(pos.trDelta, drawn, sizeof(pos.trDelta));
+		std::memcpy(apos.trDelta, drawn + 3, sizeof(apos.trDelta));
+
+		calculate(localClientNum, entityNum);
+
+		std::memcpy(pos.trDelta, offset, sizeof(pos.trDelta));
+		std::memcpy(apos.trDelta, offset + 3, sizeof(apos.trDelta));
+	}
+
+	// The engine turns a passenger by the change of the mover's angles as if they were angles of their own:
+	// on a slope, a turning bus pushed its passengers' feet into its floor. They then no longer fit, and the
+	// engine moved them up to 15 units sideways or stopped the bus for a frame. This gives them their place
+	// on the mover, a little higher where the floor still touches them.
+	static int G_TryPushingEntity_Hk(Game::gentity_s* ent, Game::gentity_s* pusher, const float* move, const float* amove)
+	{
+		const auto push = reinterpret_cast<decltype(&G_TryPushingEntity_Hk)>(Utils::Hook::Rebase(G_TryPushingEntity));
+
+		if (!ent->client || !FindForServer(pusher))
+		{
+			return push(ent, pusher, move, amove);
+		}
+
+		// The mover is at its new place already.
+		const auto* const origin = pusher->r.currentOrigin;
+		const auto* const angles = pusher->r.currentAngles;
+		const float fromAngles[3] = { angles[0] - amove[0], angles[1] - amove[1], angles[2] - amove[2] };
+
+		float offset[3], turned[3], place[3];
+
+		for (int i = 0; i < 3; ++i)
+		{
+			offset[i] = ent->r.currentOrigin[i] + move[i] - origin[i];
+		}
+
+		TurnOffset(offset, fromAngles, angles, turned);
+
+		constexpr float clearance = 0.03125f;
+		// Lower places first: the clearance of every push would add up, until the player is too far over the floor
+		// to stand on it. The mover then left him behind for a moment.
+		constexpr float lifts[] = { -0.0625f, -0.03125f, 0.0f, 0.03125f, 0.0625f, 0.125f, 0.25f, 0.5f, 1.0f, 2.0f };
+
+		for (const auto lift : lifts)
+		{
+			place[0] = origin[0] + turned[0];
+			place[1] = origin[1] + turned[1];
+			place[2] = origin[2] + turned[2] + lift;
+
+			if (reinterpret_cast<const Game::gentity_s*(*)(const Game::gentity_s*, const float*)>(Utils::Hook::Rebase(G_TestEntityPosition))(ent, place))
+			{
+				continue;
+			}
+
+			// The engine works the place out again, and a rounding error must not push it into the floor.
+			place[2] += clearance;
+
+			// It turns the offset by amove: give it the move that ends at the place.
+			float axis[3][3], placeMove[3];
+			AxisFromAngles(amove, axis);
+
+			for (int i = 0; i < 3; ++i)
+			{
+				const float along = (place[0] - origin[0]) * axis[i][0] + (place[1] - origin[1]) * axis[i][1] + (place[2] - origin[2]) * axis[i][2];
+				placeMove[i] = move[i] + along - offset[i];
+			}
+
+			return push(ent, pusher, placeMove, amove);
+		}
+
+		return push(ent, pusher, move, amove);
 	}
 
 	bool CollmapCollision::ClipToEntity(Game::trace_t* results, const float* start, const float* end, const Game::Bounds* bounds, const int contents, const float* origin)
@@ -634,11 +947,6 @@ namespace Components
 			cmodel.leaf.bounds = total;
 			cmodel.leaf.leafBrushNode = static_cast<int>(leafbrushNodes.size() - 1);
 			cmodels.push_back(cmodel);
-
-			if (radius > maxClientRadius)
-			{
-				Logger::Print("collmapcollision: {} reaches {} units from its origin, clients cull it past {}\n", physCollmap->name, radius, maxClientRadius);
-			}
 
 			const Collmap collmap{ static_cast<unsigned int>(cmodels.size() - 1), radius };
 			handles.emplace(physCollmap, collmap);
@@ -1361,6 +1669,29 @@ namespace Components
 			Game::Scr_AddEntity(box);
 		});
 
+		// <entity> setLinkOffset(<origin offset>, <angles offset>): moves a linked entity in its
+		// parent's frame. A new linkTo unlinks it first, which the engine marks as a teleport:
+		// the players see it jump there and its animation start anew.
+		GSC::Script::AddMethod("SetLinkOffset", [](const Game::scr_entref_t entref)
+		{
+			auto* const ent = reinterpret_cast<std::uint8_t*>(Game::GetEntity(entref));
+			float origin[3], angles[3];
+			Game::Scr_GetVector(0, origin);
+			Game::Scr_GetVector(1, angles);
+
+			auto* const tagInfo = *reinterpret_cast<std::uint8_t**>(ent + entityTagInfo);
+
+			if (!tagInfo)
+			{
+				GSC::Script::Scr_Error("setLinkOffset: the entity is not linked\n");
+				return;
+			}
+
+			Utils::Hook::Call<void(const float*, float*)>(AnglesToAxis)(angles, reinterpret_cast<float*>(tagInfo + tagInfoAxis));
+			std::memcpy(tagInfo + tagInfoOrigin, origin, sizeof(origin));
+			Utils::Hook::Call<void(void*)>(G_UpdateLinkedEntityState)(ent);
+		});
+
 		GSC::Script::AddMethod("SetCollisionOwner", [](const Game::scr_entref_t entref)
 		{
 			if (Game::Scr_GetNumParam() != 1)
@@ -1413,6 +1744,48 @@ namespace Components
 		}
 
 		linkEntityHook.Quick();
+
+		if (std::ranges::all_of(CG_GetEntityBoundsCalls, [](const auto call) { return Utils::Hook::BranchesTo(call, CG_GetEntityBounds, HOOK_CALL); }))
+		{
+			for (std::size_t i = 0; i < std::size(CG_GetEntityBoundsCalls); ++i)
+			{
+				entityBoundsHooks[i].Initialize(CG_GetEntityBoundsCalls[i], reinterpret_cast<void*>(CG_GetEntityBounds_Hk), HOOK_CALL)->Install()->Quick();
+			}
+		}
+		else
+		{
+			Logger::Error("collmapcollision: the client entity bounds do not read as expected, clients cull large collmaps\n");
+		}
+
+		if (std::ranges::all_of(CG_AdjustPositionForMoverCalls, [](const auto call) { return Utils::Hook::BranchesTo(call, CG_AdjustPositionForMover, HOOK_CALL); }))
+		{
+			for (std::size_t i = 0; i < std::size(CG_AdjustPositionForMoverCalls); ++i)
+			{
+				adjustPositionHooks[i].Initialize(CG_AdjustPositionForMoverCalls[i], reinterpret_cast<void*>(CG_AdjustPositionForMover_Hk), HOOK_CALL)->Install()->Quick();
+			}
+		}
+		else
+		{
+			Logger::Error("collmapcollision: the client mover prediction does not read as expected, players stutter on turning movers\n");
+		}
+
+		if (Utils::Hook::BranchesTo(CG_CalcLinkedEntityPoseCall, CG_CalcLinkedEntityPose, HOOK_CALL))
+		{
+			linkedEntityPoseHook.Initialize(CG_CalcLinkedEntityPoseCall, reinterpret_cast<void*>(CG_CalcLinkedEntityPose_Hk), HOOK_CALL)->Install()->Quick();
+		}
+		else
+		{
+			Logger::Error("collmapcollision: the client's linked entities do not read as expected, they move in steps in their parent's frame\n");
+		}
+
+		if (Utils::Hook::BranchesTo(G_TryPushingEntityCall, G_TryPushingEntity, HOOK_CALL))
+		{
+			tryPushingEntityHook.Initialize(G_TryPushingEntityCall, reinterpret_cast<void*>(G_TryPushingEntity_Hk), HOOK_CALL)->Install()->Quick();
+		}
+		else
+		{
+			Logger::Error("collmapcollision: the mover push does not read as expected, movers shift their passengers\n");
+		}
 
 		AddScriptFunctions();
 		Scheduler::Loop(FreeOrphanedBoxes, Scheduler::Pipeline::SERVER);

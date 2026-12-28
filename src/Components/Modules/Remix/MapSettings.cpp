@@ -310,6 +310,21 @@ namespace Components::Remix
 					}
 				}
 			}
+			if (const toml::value* links = FindKey(*culling, "cell_links"); links && links->is_array())
+			{
+				for (const toml::value& entry : links->as_array())
+				{
+					CullingCellLink link;
+					if (TryReadVector(entry, "from", link.from, 3) && TryReadVector(entry, "to", link.to, 3))
+					{
+						settings.cullingCellLinks.push_back(link);
+					}
+					else
+					{
+						LogWarn() << "remix: a culling cell link needs from and to positions";
+					}
+				}
+			}
 		}
 	}
 

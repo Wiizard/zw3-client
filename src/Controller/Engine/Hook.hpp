@@ -16,4 +16,5 @@ namespace Controller::Engine
 	void Attach(Runtime* runtime) noexcept;
 
 	void NoteMouseMove(int dx, int dy);
+	bool IsControllerInUse();
 }

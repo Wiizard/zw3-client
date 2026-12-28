@@ -2,6 +2,7 @@
 #include "Controller/Engine/Key.hpp"
 #include "Controller/Engine/Engine.hpp"
 #include "Components/Modules/Command.hpp"
+#include "Components/Modules/UIFeeder.hpp"
 
 #include <iostream>
 
@@ -20,6 +21,7 @@ namespace
 	struct Event { int key; int down; };
 	std::vector<Event> events;
 	std::vector<int> bindings;
+	std::vector<int> notifies;
 
 	void Require(bool value, const char* message)
 	{
@@ -34,6 +36,15 @@ namespace
 		if (std::strcmp(name, "togglecrouch") == 0) return 20;
 		if (std::strcmp(name, "+actionslot 4") == 0) return 21;
 		if (std::strcmp(name, "+attack") == 0) return 23;
+		if (std::strcmp(name, "+usereload") == 0) return 25;
+		if (std::strcmp(name, "+activate") == 0) return 27;
+		if (std::strcmp(name, "+reload") == 0) return 29;
+		if (std::strcmp(name, "+speed_throw") == 0) return 31;
+		if (std::strcmp(name, "+toggleads_throw") == 0) return 33;
+		if (std::strcmp(name, "+forward") == 0) return 35;
+		if (std::strcmp(name, "+back") == 0) return 37;
+		if (std::strcmp(name, "+moveleft") == 0) return 39;
+		if (std::strcmp(name, "+moveright") == 0) return 41;
 		return 0;
 	}
 
@@ -57,6 +68,7 @@ namespace
 			ui = {};
 			events.clear();
 			bindings.clear();
+			notifies.clear();
 		}
 		void ButtonEvent(Button button, bool down)
 		{
@@ -85,6 +97,7 @@ namespace Game
 	UI_KeyEvent_t UI_KeyEvent = [](int, int key, int down) { events.push_back({key, down}); };
 	Scoreboard_HandleInput_t Scoreboard_HandleInput = [](int, int key) { events.push_back({key, 1}); return true; };
 	Key_GetBindingForCmd_t Key_GetBindingForCmd = Binding;
+	Item_GetListBoxDef_t Item_GetListBoxDef = [](itemDef_s* item) { return item->typeData.listBox; };
 	Dvar_SetBool_t Dvar_SetBool = [](const dvar_t* dvar, bool value) { const_cast<dvar_t*>(dvar)->current.enabled = value; };
 }
 
@@ -92,12 +105,17 @@ namespace Controller::Engine
 {
 	int SnapPing(int) noexcept { return 0; }
 	bool IsSprintButtonUpRequired(int) noexcept { return false; }
-	void NotifyStancePress(int) { ++stanceNotifies; }
+	void NotifyBinding(int, int binding)
+	{
+		if (binding == 20) ++stanceNotifies;
+		notifies.push_back(binding);
+	}
 }
 
 namespace Components
 {
 	void Command::ExecBinding(int, int binding, int) { bindings.push_back(binding); }
+	int UIFeeder::FeederCount(int, float) { return 3; }
 }
 
 int main()
@@ -167,6 +185,50 @@ int main()
 		}
 		{
 			Fixture f;
+			Game::listBoxDef_s listBox{};
+			Game::itemDef_s list{};
+			list.type = Game::ITEM_TYPE_LISTBOX;
+			list.typeData.listBox = &listBox;
+			Game::itemDef_s* items[] = { &list };
+			Game::menuDef_t menu{};
+			menu.window.dynamicFlags[0] = Game::WINDOW_DYNAMIC_VISIBLE;
+			menu.items = items;
+			menu.itemCount = 1;
+			ui.menuStack[0] = &menu; ui.openMenuCount = 1;
+
+			const auto press = [&f](Button button)
+			{
+				f.ButtonEvent(button, true);
+				const int key = events.back().key;
+				f.ButtonEvent(button, false);
+				Require(events.back().key == key && events.back().down == 0, "leaving a list lost the release of its key");
+				return key;
+			};
+
+			list.cursorPos[0] = 1;
+			Require(press(Button::DpadUp) == Game::K_UPARROW && press(Button::DpadDown) == Game::K_DOWNARROW, "a row inside a list must scroll");
+			list.cursorPos[0] = 0;
+			Require(press(Button::DpadUp) == Game::K_LEFTARROW && press(Button::DpadDown) == Game::K_DOWNARROW, "up on the first row must leave the list");
+			list.cursorPos[0] = 2;
+			Require(press(Button::DpadDown) == Game::K_RIGHTARROW && press(Button::DpadUp) == Game::K_UPARROW, "down on the last row must leave the list");
+
+			list.cursorPos[0] = 1;
+			f.ButtonEvent(Button::DpadDown, true);
+			list.cursorPos[0] = 2;
+			now += 420; f.keys.Tick();
+			Require(events.back().key == Game::K_DOWNARROW, "holding down must not leave the list");
+			f.ButtonEvent(Button::DpadDown, false);
+
+			listBox.notselectable = 1;
+			listBox.elementHeight = 10.0f;
+			list.window.rect.h = 20.0f;
+			list.cursorPos[0] = 0;
+			Require(press(Button::DpadUp) == Game::K_LEFTARROW && press(Button::DpadDown) == Game::K_DOWNARROW, "a text list must scroll until its last line shows");
+			listBox.startPos[0] = 1;
+			Require(press(Button::DpadUp) == Game::K_UPARROW && press(Button::DpadDown) == Game::K_RIGHTARROW, "a fully scrolled text list must be left downwards");
+		}
+		{
+			Fixture f;
 			waiting = 1;
 			f.ButtonEvent(Button::FaceSouth, true);
 			Require(events.back().key == static_cast<int>(EngineKey::ButtonA), "rebind capture must receive the physical controller key");
@@ -207,6 +269,51 @@ int main()
 		}
 		{
 			Fixture f;
+			catcher = 0;
+			f.Stick(0.0f, 1.0f);
+			f.keys.Tick();
+			Require(notifies == std::vector<int>{35}, "pushing the move stick must tell scripts +forward once");
+			f.Stick(0.0f, -1.0f);
+			Require(notifies.size() == 3 && std::count(notifies.begin(), notifies.end(), 36) == 1
+				&& std::count(notifies.begin(), notifies.end(), 37) == 1, "reversing the stick must release +forward and press +back");
+			catcher = Game::KEYCATCH_UI;
+			f.keys.Tick();
+			Require(notifies.back() == 38, "opening a menu must release the movement for scripts");
+			catcher = 0;
+			f.Stick(1.0f, 0.0f);
+			Require(notifies.back() == 41, "the stick must tell scripts +moveright");
+			f.keys.ReleaseAll();
+			Require(notifies.back() == 42 && notifies.size() == 6, "a lost controller must release the movement for scripts");
+			Require(bindings.empty(), "movement notifications must not execute keyboard movement");
+		}
+		{
+			Fixture f;
+			catcher = 0;
+			Game::dvar_t layout{};
+			layout.current.string = "thumbstick_legacy";
+			f.dvars.sticksConfig = &layout;
+			f.Stick(1.0f, 0.0f);
+			Require(notifies.empty(), "a turning stick must not tell scripts to move sideways");
+			f.Stick(0.0f, 1.0f);
+			Require(notifies == std::vector<int>{35}, "the legacy layout still moves forward on the left stick");
+		}
+		{
+			Fixture f;
+			catcher = 0;
+			keyState.keys[static_cast<int>(EngineKey::ButtonX)].binding = Binding("+usereload");
+			keyState.keys[static_cast<int>(EngineKey::ButtonLShoulder)].binding = Binding("+speed_throw");
+			f.ButtonEvent(Button::FaceWest, true);
+			f.ButtonEvent(Button::FaceWest, false);
+			Require(notifies == std::vector<int>({27, 29, 28, 30}) && bindings == std::vector<int>({25, 26}),
+				"use/reload must tell scripts +activate and +reload while executing once");
+			notifies.clear();
+			f.ButtonEvent(Button::L1, true);
+			now += 10; f.keys.Tick();
+			f.ButtonEvent(Button::L1, false);
+			Require(notifies == std::vector<int>({33, 34}), "aiming must tell scripts +toggleads_throw once per press");
+		}
+		{
+			Fixture f;
 			now = 0xFFFFFF00u;
 			f.Stick(0.0f, 1.0f);
 			now += 420u; f.keys.Tick();
@@ -214,7 +321,7 @@ int main()
 			f.keys.ReleaseAll();
 			Require(keyState.anyKeyDown == 0, "disconnect cleanup left a key held");
 		}
-		std::cout << "Controller input: held sticks, repeats, reversals, diagonals, menu routes, rebinds, stance/slide and prompt ownership passed\n";
+		std::cout << "Controller input: held sticks, repeats, reversals, diagonals, menu routes, rebinds, stance/slide, script commands and prompt ownership passed\n";
 		return 0;
 	}
 	catch (const std::exception& error)

@@ -16,6 +16,9 @@ namespace Components
 		static int Height();
 
 		static void OnBackendFrame(const std::function<BackendCallback>& callback);
+
+		// After an image inside a fastfile became a texture
+		static void OnTextureLoaded(const Game::GfxImageLoadDef* loadDef, const Game::GfxImage* image);
 		static void OnNextBackendFrame(const std::function<BackendCallback>& callback);
 
 		static void OnDeviceRecoveryEnd(const std::function<Callback>& callback);

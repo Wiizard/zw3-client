@@ -14,7 +14,8 @@ namespace Components::Menu
     {
       constexpr uint64_t mib (1024 * 1024);
 
-      // How much larger than its fast file a map is once loaded. Stock map
+      // How much larger than its fast file a map is once loaded, for one
+      // that doesn't say so itself. Stock map
       // zones decompress to two to three times their size; four leaves
       // room for a map that compresses better than they do.
       //
@@ -44,12 +45,18 @@ namespace Components::Menu
       }
     }
 
-    requirement
-    require (uint64_t file_size) noexcept
+    uint64_t
+    estimate (uint64_t file_size) noexcept
     {
-      const uint64_t z (file_size * expansion);
+      return file_size * expansion;
+    }
 
-      return requirement {z + zone_margin, z + physical_margin, entry_need};
+    requirement
+    require (uint64_t loaded) noexcept
+    {
+      return requirement {loaded + zone_margin,
+                          loaded + physical_margin,
+                          entry_need};
     }
 
     optional<string>

@@ -122,6 +122,12 @@ namespace Components::Remix
 		float radius = 0.0f;
 	};
 
+	struct CullingCellLink
+	{
+		float from[3] = {};
+		float to[3] = {};
+	};
+
 	struct MapZone
 	{
 		std::string name;
@@ -156,6 +162,7 @@ namespace Components::Remix
 		std::optional<float> propDistanceScale;
 		std::vector<std::string> keptModels;
 		std::vector<CullingArea> cullingAreas;
+		std::vector<CullingCellLink> cullingCellLinks;
 
 		OptionList remixOptions;
 		float remixBlendSeconds = 0.0f;

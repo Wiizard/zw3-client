@@ -33,6 +33,11 @@ namespace Components
 		Controller::Engine::NoteMouseMove(dx, dy);
 	}
 
+	bool Gamepad::IsInUse()
+	{
+		return Controller::Engine::IsControllerInUse();
+	}
+
 	void Gamepad::SubmitRumble()
 	{
 		if (runtime == nullptr)

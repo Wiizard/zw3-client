@@ -102,7 +102,7 @@ namespace Components
 
 		const auto launchParameters = Utils::String::Convert(Utils::GetLaunchParameters());
 
-		const std::string clientVersion = "4.0.0";
+		const std::string clientVersion = "5.0.0";
 		const std::string clientInfo = std::format("Client Info:\nZW3 Version: {}\nOS Version: {}\nParameters: {}",
 			clientVersion, osVersion, launchParameters);
 
@@ -289,6 +289,10 @@ namespace Components
 				CopyToClipboard(description);
 			}
 		}
+
+		// The log and script files still queued on the file worker, so the log shows what
+		// led up to the crash. Bounded: the worker may be what crashed or be stuck on the disk.
+		Utils::FileWorker::Drain(std::chrono::seconds(2));
 
 		std::string dumpPath;
 		const bool wroteDump = WriteMiniDump(exceptionInfo, dumpPath);

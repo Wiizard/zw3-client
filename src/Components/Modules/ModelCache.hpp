@@ -23,6 +23,7 @@ namespace Components
 
 	private:
 		static void WidenModelIndexFields();
+		static void WidenEntityModelFields();
 		static void RelocateGameModels();
 		static void RelocateCachedModels();
 		static void* CG_Init_Memset_Hook(void* dest, int value, std::size_t size);

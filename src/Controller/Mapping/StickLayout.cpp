@@ -14,7 +14,7 @@ namespace Controller::Mapping
 		return std::clamp(stick.Magnitude() * component, -1.0f, 1.0f);
 	}
 
-	static VirtualAxis AxisFor(StickLayout layout, Stick which, bool isHorizontal) noexcept
+	VirtualAxis AxisFor(StickLayout layout, Stick which, bool isHorizontal) noexcept
 	{
 		const bool isSouthpaw = layout == StickLayout::Southpaw || layout == StickLayout::LegacySouthpaw;
 		const bool isLegacy = layout == StickLayout::Legacy || layout == StickLayout::LegacySouthpaw;

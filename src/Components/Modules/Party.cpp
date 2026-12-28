@@ -175,10 +175,10 @@ namespace Components
 
 	static Dvar::Var party_host;
 
-	static const char* zombieModeNames[] = { "Normal", "Classic", "Hardcore", nullptr };
+	static const char* zombieModeNames[] = { "Normal", "Classic", "Hardcore", "Dead Ops Arcade", nullptr };
 	static const char* partyPrivacyNames[] = { "Open", "Invite-Only", "Closed", nullptr };
 
-	constexpr int zombieModeCount = 3;
+	constexpr int zombieModeCount = 4;
 
 	struct HostSetting
 	{
@@ -202,7 +202,7 @@ namespace Components
 		{ "ui_showdamage", "zw3_pref_ui_showdamage", 1, 1, "Saved damage visibility preference", "SaveShowDamageSetting" },
 		{ "ui_perklocations", "zw3_pref_ui_perklocations", 0, 1, "Saved perk location preference", "SavePerkLocationsSetting" },
 		{ "thirdPerson", "zw3_pref_thirdPerson", 0, 1, "Saved third-person preference", "SaveThirdPersonSetting" },
-		{ "zombiemode", "zw3_pref_zombiemode", 0, 2, "Saved zombie mode preference", nullptr },
+		{ "zombiemode", "zw3_pref_zombiemode", 0, zombieModeCount - 1, "Saved zombie mode preference", nullptr },
 		{ "addBots", "zw3_pref_addBots", 0, 3, "Saved bot count preference", nullptr },
 		{ "partyPrivacy", "zw3_pref_partyPrivacy", 0, 2, "Saved party privacy preference", "SavePartyPrivacySetting" },
 	};
@@ -1370,6 +1370,35 @@ namespace Components
 		auto fields = ParseAutosave(DecryptAutosave(encrypted));
 		if (!IsValidAutosave(fields)) return {};
 		return fields;
+	}
+
+	// The menu banner polls this four times a second on the main thread, also in game. Reading,
+	// decrypting and checking the whole save took 20-40 ms there and stalled frames, so the
+	// file is read again only when its size or write time changed.
+	static bool HasValidAutosave()
+	{
+		static std::string lastPath;
+		static __int64 lastSize = -1;
+		static __time64_t lastWrite = 0;
+		static bool lastValid = false;
+
+		const auto path = GetAutosavePath();
+		struct _stat64 status{};
+		if (path.empty() || _stat64(path.data(), &status) != 0)
+		{
+			lastSize = -1;
+			return lastValid = false;
+		}
+
+		if (path != lastPath || status.st_size != lastSize || status.st_mtime != lastWrite)
+		{
+			lastPath = path;
+			lastSize = status.st_size;
+			lastWrite = status.st_mtime;
+			lastValid = !ReadValidAutosave().empty();
+		}
+
+		return lastValid;
 	}
 
 	static void SetAutosaveDvar(const char* name, const std::string& value)
@@ -3313,7 +3342,9 @@ namespace Components
 		Scheduler::Loop([]
 		{
 			if (!Game::Dvar_FindVar("autosave_available")) return;
-			const bool available = IsHostingParty() && !ReadValidAutosave().empty();
+			// Only the private lobby's banner shows this; a running map never needs it.
+			if (Game::CL_IsCgameInitialized(0)) return;
+			const bool available = IsHostingParty() && HasValidAutosave();
 			const int now = Game::Sys_Milliseconds();
 			if (available != Dvar::Var("autosave_available").Get<bool>())
 			{

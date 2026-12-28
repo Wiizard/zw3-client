@@ -4,6 +4,7 @@
 #include "Script.hpp"
 #include "../Events.hpp"
 #include "../Logger.hpp"
+#include "../Scheduler.hpp"
 
 namespace Components::GSC
 {
@@ -47,10 +48,39 @@ namespace Components::GSC
 
 		coreRoot = coreRoot / "zw3" / "core";
 
-		std::error_code error;
-		std::filesystem::create_directories(coreRoot / Game::SCRIPTDATA_DIR, error);
+		// Once per root: this runs for every script file call, some of them on every kill.
+		static std::filesystem::path createdRoot;
+		if (createdRoot != coreRoot)
+		{
+			std::error_code error;
+			std::filesystem::create_directories(coreRoot / Game::SCRIPTDATA_DIR, error);
+			createdRoot = coreRoot;
+		}
 
 		return coreRoot / spath;
+	}
+
+	// A "write" goes to a temporary file that then replaces the old one, so whoever reads the
+	// file meanwhile (the client's profile, another instance) sees the old or the new text,
+	// never half of it.
+	static void WriteScriptFile(const std::string& dest, const std::string& data, const bool append)
+	{
+		if (append)
+		{
+			Utils::IO::WriteFile(dest, data, true);
+			return;
+		}
+
+		const auto temporary = dest + ".tmp";
+		if (Utils::IO::WriteFile(temporary, data, false)
+			&& MoveFileExA(temporary.data(), dest.data(), MOVEFILE_REPLACE_EXISTING))
+		{
+			return;
+		}
+
+		// A reader holding the file open blocks the replace; write it in place then.
+		DeleteFileA(temporary.data());
+		Utils::IO::WriteFile(dest, data, false);
 	}
 
 	void IO::GScr_OpenFile()
@@ -79,6 +109,7 @@ namespace Components::GSC
 		}
 
 		const auto dest = BuildPath(filepath);
+		Utils::FileWorker::Drain();
 
 		_set_errno(0);
 		const auto result = fopen_s(&openScriptIOFileHandle, dest.string().data(), "r");
@@ -130,6 +161,37 @@ namespace Components::GSC
 		openScriptIOFileHandle = nullptr;
 	}
 
+	constexpr int maxReadLength = (1 << 16) - 1;
+
+	static std::string CutPiece(const std::string& text, const std::size_t offset, const std::size_t maxLength, const std::string& separator)
+	{
+		if (offset >= text.size())
+		{
+			return {};
+		}
+
+		auto length = std::min(maxLength, text.size() - offset);
+
+		if (!separator.empty() && offset + length < text.size())
+		{
+			const auto cut = length >= separator.size() ? text.rfind(separator, offset + length - separator.size()) : std::string::npos;
+
+			if (cut != std::string::npos && cut >= offset)
+			{
+				length = cut + separator.size() - offset;
+			}
+			else
+			{
+				// A record longer than the piece comes whole, never cut in two
+				const auto next = text.find(separator, offset);
+				length = (next == std::string::npos ? text.size() : next + separator.size()) - offset;
+			}
+		}
+
+		// One script string holds no more than this
+		return text.substr(offset, std::min<std::size_t>(length, maxReadLength));
+	}
+
 	void IO::AddScriptFunctions()
 	{
 		Script::AddFunction("FileWrite", []
@@ -149,9 +211,14 @@ namespace Components::GSC
 				mode = "write";
 			}
 
+			// Scripts write rank, stats and challenge files on kills and every half second
+			// while experience comes in. On the main thread a busy disk froze the game for a
+			// second or more, so the write runs on the file worker; reads drain it first.
 			const auto append = mode == "append"s;
-			const auto dest = BuildPath(filepath);
-			Utils::IO::WriteFile(dest.string(), text, append);
+			Utils::FileWorker::Post([dest = BuildPath(filepath).string(), data = std::string(text), append]
+			{
+				WriteScriptFile(dest, data, append);
+			});
 		});
 
 		Script::AddFunction("FileRead", []
@@ -163,17 +230,51 @@ namespace Components::GSC
 				return;
 			}
 
-			const auto dest = BuildPath(filepath);
+			const auto dest = BuildPath(filepath).string();
 
-			std::string file;
-
-			if (!Utils::IO::ReadFile(dest.string(), &file))
+			// FileRead(path, offset, length[, separator]) returns a piece of the file: at most
+			// length characters from offset on, cut after the last separator in them when the file
+			// goes on. Script strings share 768 KiB of engine memory that many small strings split
+			// up, so a whole 60 KB waypoint file may not find room there, but small pieces do.
+			if (Game::Scr_GetNumParam() >= 3)
 			{
-				Logger::Error("FileRead: file '{}' not found!\n", dest.string());
+				const auto offset = static_cast<std::size_t>(std::max(Game::Scr_GetInt(1), 0));
+				const auto maxLength = static_cast<std::size_t>(std::clamp(Game::Scr_GetInt(2), 0, maxReadLength));
+				const std::string separator = Game::Scr_GetNumParam() >= 4 ? Game::Scr_GetString(3) : "";
+
+				// A file comes in hundreds of pieces: offset 0 reads it, the rest come from that copy
+				static std::string pieceFile;
+				static std::string pieceText;
+
+				if (offset == 0 || pieceFile != dest)
+				{
+					Utils::FileWorker::Drain();
+					pieceFile.clear();
+
+					if (!Utils::IO::ReadFile(dest, &pieceText))
+					{
+						Logger::Error("FileRead: file '{}' not found!\n", dest);
+						return;
+					}
+
+					pieceFile = dest;
+				}
+
+				Game::Scr_AddString(CutPiece(pieceText, offset, maxLength, separator).data());
 				return;
 			}
 
-			file = file.substr(0, (1 << 16) - 1);
+			Utils::FileWorker::Drain();
+
+			std::string file;
+
+			if (!Utils::IO::ReadFile(dest, &file))
+			{
+				Logger::Error("FileRead: file '{}' not found!\n", dest);
+				return;
+			}
+
+			file = file.substr(0, maxReadLength);
 			Game::Scr_AddString(file.data());
 		});
 
@@ -187,6 +288,7 @@ namespace Components::GSC
 			}
 
 			const auto dest = BuildPath(filepath);
+			Utils::FileWorker::Drain();
 			Game::Scr_AddBool(Utils::IO::FileExists(dest.string()));
 		});
 
@@ -200,6 +302,7 @@ namespace Components::GSC
 			}
 
 			const auto dest = BuildPath(filepath);
+			Utils::FileWorker::Drain();
 			Game::Scr_AddBool(Utils::IO::RemoveFile(dest.string()));
 		});
 
@@ -215,6 +318,7 @@ namespace Components::GSC
 
 			const auto from = BuildPath(filepath);
 			const auto to = BuildPath(destpath);
+			Utils::FileWorker::Drain();
 
 			std::error_code err;
 			std::filesystem::rename(from, to, err);
@@ -241,6 +345,7 @@ namespace Components::GSC
 
 			const auto from = BuildPath(filepath);
 			const auto to = BuildPath(destpath);
+			Utils::FileWorker::Drain();
 
 			std::error_code err;
 			std::filesystem::copy(from, to, err);
@@ -290,6 +395,13 @@ namespace Components::GSC
 		openScriptIOFileHandle = nullptr;
 
 		AddScriptFunctions();
+
+		// Script files and the console log the file worker still holds go to disk before the
+		// process ends.
+		Scheduler::OnShutdown([]
+		{
+			Utils::FileWorker::Drain(std::chrono::seconds(10));
+		});
 
 		const bool isOpenFileIntact = Utils::Hook::Get<std::uintptr_t>(openFileEntry + 8) == Utils::Hook::Rebase(emptyBuiltin);
 		const bool isCloseFileIntact = Utils::Hook::Get<std::uintptr_t>(closeFileEntry + 8) == Utils::Hook::Rebase(emptyBuiltin);

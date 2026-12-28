@@ -99,7 +99,10 @@ namespace Components::ClipMap
 	{
 		const int width = std::clamp(static_cast<int>(std::ceil(box.halfSize[0])) + 1, 1, 255);
 		const int down = std::clamp(2 - static_cast<int>(std::floor(box.midPoint[2] - box.halfSize[2])), 1, 255);
-		const int up = std::clamp(static_cast<int>(std::ceil(box.midPoint[2] + box.halfSize[2])) + 33, 1, 255);
+		// All three at 255 would read as 0xFFFFFF, the engine's brush model solid: the client then
+		// stops animating a script model (TranZit's bus, radius 449, lost its door anims). Its top
+		// therefore stays one unit lower.
+		const int up = std::clamp(static_cast<int>(std::ceil(box.midPoint[2] + box.halfSize[2])) + 33, 1, width == 255 && down == 255 ? 254 : 255);
 
 		return width | (down << 8) | (up << 16);
 	}

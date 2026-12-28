@@ -40,7 +40,7 @@ namespace Components::Remix
 		for (int handle = 0; handle < 2048; ++handle)
 		{
 			const auto* entity = Game::CG_GetEntity(0, handle);
-			if (!entity->nextValid) continue;
+			if (!(entity->flags & Game::CENT_NEXT_VALID)) continue;
 			const auto* object = Game::Com_GetClientDObj(handle, 0);
 			if (!object || !object->models) continue;
 			for (unsigned int index = 0; index < object->numModels; ++index)

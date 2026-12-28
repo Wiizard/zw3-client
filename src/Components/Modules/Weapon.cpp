@@ -98,6 +98,10 @@ namespace Components
 	static Utils::Hook viewWeaponHooks[std::size(CG_ViewWeaponCalls)];
 	static bool isMeleeWeaponShown = false;
 
+	// The player state this client predicts is the first member of its cg_s.
+	constexpr std::uintptr_t cgArray = 0x1404769A0;
+	static bool isTriggerHeld = false;
+
 	// The converter writes a hold fire time into BO2's "Charge Shot" weapons. The engine itself only
 	// reads that time for grenades.
 	static bool IsChargeShotWeapon(const unsigned int weapon)
@@ -111,6 +115,20 @@ namespace Components
 
 		return def && def->weapType == Game::WEAPTYPE_PROJECTILE && def->fireType == Game::WEAPON_FIRETYPE_SINGLESHOT
 			&& def->iHoldFireTime > 0;
+	}
+
+	// The milliseconds each charge level of the weapon in the hands takes, 0 if it does not charge now.
+	int Weapon::GetChargeLevelTime(const Game::playerState_s& ps)
+	{
+		const int state = ps.weapState[Game::WEAPON_HAND_RIGHT].weaponState;
+		const bool isReloading = state >= Game::WEAPON_RELOADING && state <= Game::WEAPON_RELOAD_END;
+
+		return !isReloading && IsChargeShotWeapon(ps.weapCommon.weapon) ? Game::BG_GetWeaponDef(ps.weapCommon.weapon)->iHoldFireTime : 0;
+	}
+
+	bool Weapon::IsTriggerHeld()
+	{
+		return isTriggerHeld;
 	}
 
 	// The engine plays WEAP_ANIM_HOLD_FIRE for thrown grenades only. Here it draws the bow while the
@@ -236,6 +254,11 @@ namespace Components
 		// How long it was held is up to the scripts (AttackButtonPressed reads the real button).
 		const bool isCharging = pm && pm->ps && IsChargeShotWeapon(pm->ps->weapCommon.weapon);
 		const int attack = isCharging ? (pm->cmd.buttons & Game::CMD_BUTTON_ATTACK) : 0;
+
+		if (pm && pm->ps == reinterpret_cast<const Game::playerState_s*>(Utils::Hook::Rebase(cgArray)))
+		{
+			isTriggerHeld = attack != 0;
+		}
 
 		if (isCharging)
 		{
@@ -981,7 +1004,6 @@ namespace Components
 	};
 
 	constexpr std::uintptr_t imageBase = 0x140000000;
-	constexpr std::uintptr_t cgArray = 0x1404769A0;
 
 	constexpr std::size_t hintMaterialCount = Weapon::BASEGAME_WEAPON_LIMIT + 5;
 	constexpr std::size_t newHintMaterialCount = Weapon::WEAPON_LIMIT + 5;

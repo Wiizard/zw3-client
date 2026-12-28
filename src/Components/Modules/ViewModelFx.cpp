@@ -79,14 +79,34 @@ namespace Components::ViewModelFxSetup
 		std::array<float, 3> cold;
 	};
 
+	// The crystals of BO2's upgraded staffs shine brighter while the shot is charged: each of them from
+	// its own charge level on, with another image. "t6EmCharged" is that glow with the level behind it.
+	constexpr unsigned int chargedGlowHash = 0xDC23CD74;
+	constexpr unsigned int glowMapHash = 0xCC420CB7; // "t6EmissionMap"
+	constexpr unsigned int chargedGlowMapHash = 0x44400F2A; // "t6EmissionOn"
+	constexpr int maxChargeLevel = 3;
+
+	struct ChargeMaterial
+	{
+		float* glow;
+		const float* charged;
+		std::array<float, 3> calm;
+		Game::GfxImage** image;
+		Game::GfxImage* calmImage;
+		Game::GfxImage* chargedImage;
+	};
+
 	struct GunDials
 	{
 		const Game::DObj* dobj;
 		std::array<unsigned char, dialCount> bones;
 		std::array<float, dialCount> degrees;
 		std::vector<GlowMaterial> glows;
+		std::vector<ChargeMaterial> charges;
 		float heat;
 		int time;
+		int chargeStart;
+		bool isCharging;
 	};
 
 	static GunDials gunDials;
@@ -166,6 +186,27 @@ namespace Components::ViewModelFxSetup
 		return nullptr;
 	}
 
+	static Game::GfxImage** FindMaterialImage(const Game::Material* material, const unsigned int hash)
+	{
+		for (unsigned int i = 0; i < material->textureCount; ++i)
+		{
+			if (material->textureTable[i].nameHash == hash)
+			{
+				return &material->textureTable[i].u.image;
+			}
+		}
+
+		return nullptr;
+	}
+
+	static void ShowCharge(const ChargeMaterial& material, const int level)
+	{
+		const bool isCharged = level > 0 && static_cast<float>(level) >= material.charged[3];
+
+		std::copy_n(isCharged ? material.charged : material.calm.data(), material.calm.size(), material.glow);
+		*material.image = isCharged ? material.chargedImage : material.calmImage;
+	}
+
 	// The next gun must not start with the glow the last one ended with, and the materials belong to
 	// the fastfile: they go back to how they were loaded.
 	static void ReleaseGunDials()
@@ -173,6 +214,11 @@ namespace Components::ViewModelFxSetup
 		for (const auto& glow : gunDials.glows)
 		{
 			std::copy(glow.cold.begin(), glow.cold.end(), glow.glow);
+		}
+
+		for (const auto& material : gunDials.charges)
+		{
+			ShowCharge(material, 0);
 		}
 
 		gunDials = {};
@@ -207,9 +253,18 @@ namespace Components::ViewModelFxSetup
 			{
 				gunDials.glows.push_back({ glow, hot, { glow[0], glow[1], glow[2] } });
 			}
+
+			const float* const charged = glow ? FindMaterialConstant(material, chargedGlowHash) : nullptr;
+			Game::GfxImage** const image = charged ? FindMaterialImage(material, glowMapHash) : nullptr;
+			Game::GfxImage** const chargedImage = image ? FindMaterialImage(material, chargedGlowMapHash) : nullptr;
+
+			if (chargedImage && std::ranges::none_of(gunDials.charges, [&](const ChargeMaterial& known) { return known.glow == glow; }))
+			{
+				gunDials.charges.push_back({ glow, charged, { glow[0], glow[1], glow[2] }, image, *image, *chargedImage });
+			}
 		}
 
-		if (gunDials.bones[dialCount - 1] != noBone || !gunDials.glows.empty())
+		if (gunDials.bones[dialCount - 1] != noBone || !gunDials.glows.empty() || !gunDials.charges.empty())
 		{
 			gunDials.dobj = dobj;
 		}
@@ -240,6 +295,32 @@ namespace Components::ViewModelFxSetup
 		return true;
 	}
 
+	// The charge level counts like in the script of the staffs (zw\weapons\staffs::ChargeWatch): one
+	// level at once and one more for each hold fire time, as long as the trigger is held.
+	static void UpdateCharge(const Game::cg_s& cg, const int ammo)
+	{
+		if (gunDials.charges.empty())
+		{
+			return;
+		}
+
+		const int levelTime = ammo > 0 ? Weapon::GetChargeLevelTime(cg.predictedPlayerState) : 0;
+		const bool isCharging = levelTime > 0 && Weapon::IsTriggerHeld();
+
+		if (isCharging && (!gunDials.isCharging || cg.time < gunDials.chargeStart))
+		{
+			gunDials.chargeStart = cg.time;
+		}
+
+		gunDials.isCharging = isCharging;
+		const int level = isCharging ? std::min(1 + (cg.time - gunDials.chargeStart) / levelTime, maxChargeLevel) : 0;
+
+		for (const auto& material : gunDials.charges)
+		{
+			ShowCharge(material, level);
+		}
+	}
+
 	static void UpdateGunDials(const Game::cg_s& cg)
 	{
 		const float seconds = static_cast<float>(cg.time - gunDials.time) / 1000.0f;
@@ -263,6 +344,8 @@ namespace Components::ViewModelFxSetup
 			const float step = isNew ? 360.0f : dialDegreesPerSecond * seconds;
 			gunDials.degrees[i] += std::clamp(way, -step, step);
 		}
+
+		UpdateCharge(cg, ammo);
 
 		const float heat = 1.0f - std::clamp(static_cast<float>(ammo) / static_cast<float>(size), 0.0f, 1.0f);
 		gunDials.heat += isNew ? heat - gunDials.heat : (heat - gunDials.heat) * std::min(seconds * 4.0f, 1.0f);

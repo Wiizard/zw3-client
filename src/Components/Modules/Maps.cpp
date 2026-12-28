@@ -95,7 +95,9 @@ namespace Components
 	constexpr std::uintptr_t PMem_Init_SizeStore = 0x14028AB91;
 	static const std::uint8_t sizeArg[] = { 0xBA, 0x00, 0x00, 0xC0, 0x12 };
 	static const std::uint8_t sizeStore[] = { 0xC7, 0x05, 0xE9, 0xD1, 0x47, 0x06, 0x00, 0x00, 0xC0, 0x12 };
-	constexpr std::uint32_t hunkSize = 0x40000000;
+	// Holds every loaded zone: the game mode's own files take 650 MiB of it, a large BO3 map 350 MiB.
+	// The engine keeps the size and its offsets as signed 32-bit values, so stay below 2 GiB.
+	constexpr std::uint32_t hunkSize = 0x60000000;
 
 	static Utils::Hook hooks[3 + std::size(loadscreenZoneCalls) + 2 + std::size(G_SpawnTurretCalls) + 2];
 

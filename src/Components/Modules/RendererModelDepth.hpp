@@ -82,7 +82,7 @@ namespace Components::RendererModelDepth
 	void Draw(void* context, void** list)
 	{
 		const auto draw = reinterpret_cast<DrawList>(Utils::Hook::Rebase(slots[Index].function));
-		void* const first = *list;
+		void* again[] = { list[0], list[1] }; // Where the list goes on and where it ends
 		draw(context, list);
 
 		if (!isOpen)
@@ -113,9 +113,8 @@ namespace Components::RendererModelDepth
 
 		if (drawTo(surface))
 		{
-			void* again = first;
 			device->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
-			draw(context, &again);
+			draw(context, again);
 			device->SetRenderState(D3DRS_ZFUNC, compare);
 		}
 

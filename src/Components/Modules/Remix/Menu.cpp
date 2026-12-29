@@ -1743,6 +1743,16 @@ namespace Components::Remix::Menu
 							  " and the game stops drawing models and effects there too (r_zfar). Past it is the sky,"
 							  " so keep it beyond what you can see on open maps. Save for this map keeps it.");
 
+		if (ImGui::SliderFloat("Models outside the view", &distanceConfig.remixPropReach, 0.0f, 10000.0f,
+				distanceConfig.remixPropReach > 0.0f ? "up to %.0f units" : "whole map"))
+		{
+			SetPropReach(distanceConfig.remixPropReach);
+		}
+
+		ImGui::SetItemTooltip("How far around you the map's models behind and beside the screen stay in reflections, shadows"
+							  " and bounced light. What you see and what is large for its distance is always there."
+							  " Sending all of them (0) can halve the frame rate on maps with thousands of models.");
+
 		bool isOffscreenWorldEnabled = IsOffscreenWorldEnabled();
 
 		if (ImGui::Checkbox("Off-screen world for reflections", &isOffscreenWorldEnabled))

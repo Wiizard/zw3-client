@@ -89,6 +89,7 @@ namespace Components::Remix::Core
 		bool remixPlayerBodyShadow = false;
 		int remixViewCulling = 0;
 		float remixDrawDistance = 0.0f;
+		float remixPropReach = 1500.0f;
 		bool remixMapGrade = true;
 		float remixMapGradeStrength = 0.5f;
 		bool remixDrawEffects = true;

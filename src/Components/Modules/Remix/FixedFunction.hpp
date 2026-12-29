@@ -100,4 +100,7 @@ namespace Components::Remix
 	// Draw distance in game units (0 = the whole map). Big world and prop batches are split into 4096 unit chunks
 	// that are left out past it, and the engine's r_zfar is set to it so entities, effects and big props stop there.
 	void SetDrawDistance(float distance);
+
+	// How far around the player the map's models the engine left out stay part of the traced scene. 0 keeps them all.
+	void SetPropReach(float distance);
 }

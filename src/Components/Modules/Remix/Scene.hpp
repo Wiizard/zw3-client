@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <string>
 
+#include "PropReach.hpp"
+
 namespace Components::Remix
 {
 	struct RemixStats
@@ -34,6 +36,8 @@ namespace Components::Remix
 	bool InstallHooks();
 
 	bool TryGetCameraOrigin(float* origin);
+
+	bool TryGetViewCone(ViewCone& view);
 
 	bool TryProjectToScreen(const float* point, float width, float height, float* screen);
 

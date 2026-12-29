@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -29,6 +30,7 @@
 #include "Iw4.hpp"
 #include "Look.hpp"
 #include "Options.hpp"
+#include "PropReach.hpp"
 #include "Api.hpp"
 #include "Camo.hpp"
 #include "PatchCalls.hpp"
@@ -119,6 +121,9 @@ namespace Components::Remix
 	{
 		UINT startIndex = 0;
 		UINT triCount = 0;
+		// The chunk's own vertices, for batches that keep them together. 0 where chunks share the batch's.
+		UINT firstVertex = 0;
+		UINT vertexCount = 0;
 		float bounds[6] = { FLT_MAX, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX };
 	};
 
@@ -182,6 +187,7 @@ namespace Components::Remix
 		std::uint32_t instance;
 		std::uint16_t vertexCount;
 		std::uint16_t triCount;
+		float radius = 0.0f;
 	};
 
 	static constexpr unsigned maxBakedModelVertices = 1000;
@@ -1742,10 +1748,38 @@ namespace Components::Remix
 
 	static float drawDistance = 0.0f;
 	static float appliedZfar = -1.0f;
+	static float propReach = 0.0f;
 
 	void SetDrawDistance(float distance)
 	{
 		drawDistance = std::max(distance, 0.0f);
+	}
+
+	void SetPropReach(float distance)
+	{
+		propReach = std::max(distance, 0.0f);
+	}
+
+	// The map's small models: every chunk is a draw of its own with only its own vertices, since Remix reads all vertices
+	// of a draw every frame.
+	static void DrawPropChunks(IDirect3DDevice9* device, const MaterialBatch& batch, bool isOnScreen)
+	{
+		ViewCone view;
+		const bool hasView = TryGetViewCone(view);
+
+		for (const BatchChunk& chunk : batch.chunks)
+		{
+			const bool isTooFar = drawDistance > 0.0f && BoundsDistance(view.origin, chunk.bounds) > drawDistance;
+
+			if (hasView && (isTooFar || !IsPropGroupNeeded(view, chunk.bounds, propReach, isOnScreen)))
+			{
+				++stats.chunksBeyondDrawDistance;
+				continue;
+			}
+
+			DrawWetIndexed(device, 0, chunk.firstVertex, chunk.vertexCount, chunk.startIndex, chunk.triCount);
+			++stats.chunksDrawn;
+		}
 	}
 
 	// The whole batch with the draw distance off (the same single draw as before chunks), otherwise each chunk whose
@@ -2931,6 +2965,61 @@ namespace Components::Remix
 		}
 	}
 
+	static bool TryMeasureSurface(const StaticSurfaceRecord& record, WorldVertex* vertices, float& radius)
+	{
+		__try
+		{
+			const auto* packedVertices = ReadAt<const unsigned char*>(record.surface + Iw4::xSurfaceVerts0);
+
+			if (!packedVertices || ReadAt<std::uint16_t>(record.surface + Iw4::xSurfaceVertCount) != record.vertexCount)
+			{
+				return false;
+			}
+
+			ConvertPackedVertices(packedVertices, record.vertexCount, vertices, false);
+			float farthest = 0.0f;
+
+			for (std::uint16_t i = 0; i < record.vertexCount; ++i)
+			{
+				const float* position = vertices[i].position;
+				farthest = std::max(farthest, position[0] * position[0] + position[1] * position[1] + position[2] * position[2]);
+			}
+
+			radius = std::sqrt(farthest);
+			return true;
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			return false;
+		}
+	}
+
+	// How far each big model reaches from its origin, and an order that draws copies after each other.
+	static void PrepareBigProps(std::uintptr_t drawInsts)
+	{
+		std::unordered_map<std::uintptr_t, float> radii;
+		std::vector<WorldVertex> vertices(UINT16_MAX);
+
+		for (StaticSurfaceRecord& record : bigPropRecords)
+		{
+			const auto [entry, isNew] = radii.try_emplace(record.surface, FLT_MAX);
+
+			if (isNew)
+			{
+				TryMeasureSurface(record, vertices.data(), entry->second);
+			}
+
+			// A model that could not be measured stays drawn.
+			const auto scale = ReadAt<float>(drawInsts + record.instance * Iw4::smodelDrawInstStride + Iw4::smodelDrawInstScale);
+			record.radius = entry->second == FLT_MAX ? FLT_MAX : entry->second * std::abs(scale);
+		}
+
+		std::stable_sort(bigPropRecords.begin(), bigPropRecords.end(), [](const auto& left, const auto& right)
+		{
+			return std::tie(left.material, left.surface) < std::tie(right.material, right.surface);
+		});
+	}
+
 	static void BuildStaticModelBatches(IDirect3DDevice9* device, std::uintptr_t drawInsts, std::uint32_t modelCount)
 	{
 		ReleaseStaticModelBatches();
@@ -2984,6 +3073,34 @@ namespace Components::Remix
 		std::uint64_t totalIndices = 0;
 		std::size_t bakedRecordCount = 0;
 
+		// A map can hold more small models than the shared buffers take. Then the larger ones of them are drawn on their own.
+		std::vector<unsigned> modelVertices(modelCount, 0);
+
+		for (std::size_t i = 0; i < recordCount; ++i)
+		{
+			modelVertices[records[i].instance] += records[i].vertexCount;
+		}
+
+		std::vector<unsigned> bakedVertices;
+
+		for (std::uint32_t i = 0; i < modelCount; ++i)
+		{
+			if (baked[i] != 0)
+			{
+				bakedVertices.push_back(modelVertices[i]);
+			}
+		}
+
+		const unsigned largestShared = LargestSharedModel(std::move(bakedVertices), maxBakedModelVertices, maxStaticBatchVertices);
+
+		for (std::uint32_t i = 0; i < modelCount; ++i)
+		{
+			if (modelVertices[i] > largestShared)
+			{
+				baked[i] = 0;
+			}
+		}
+
 		for (std::size_t i = 0; i < recordCount; ++i)
 		{
 			if (baked[records[i].instance] == 0)
@@ -2998,6 +3115,7 @@ namespace Components::Remix
 
 		recordCount = bakedRecordCount;
 		bigPropDrawnScene.assign(modelCount, 0);
+		PrepareBigProps(drawInsts);
 
 		for (std::size_t i = 0; i < recordCount; ++i)
 		{
@@ -3096,6 +3214,7 @@ namespace Components::Remix
 
 			BatchChunk chunk;
 			chunk.startIndex = indexCursor;
+			chunk.firstVertex = vertexCursor;
 			std::uint64_t chunkCell = 0;
 			bool hasChunkCell = false;
 
@@ -3108,9 +3227,11 @@ namespace Components::Remix
 				if (hasChunkCell && cell != chunkCell && indexCursor > chunk.startIndex)
 				{
 					chunk.triCount = (indexCursor - chunk.startIndex) / 3u;
+					chunk.vertexCount = vertexCursor - chunk.firstVertex;
 					batch.chunks.push_back(chunk);
 					chunk = BatchChunk{};
 					chunk.startIndex = indexCursor;
+					chunk.firstVertex = vertexCursor;
 				}
 
 				chunkCell = cell;
@@ -3134,6 +3255,7 @@ namespace Components::Remix
 			if (didWriteAll && indexCursor > chunk.startIndex)
 			{
 				chunk.triCount = (indexCursor - chunk.startIndex) / 3u;
+				chunk.vertexCount = vertexCursor - chunk.firstVertex;
 				batch.chunks.push_back(chunk);
 			}
 
@@ -3208,7 +3330,7 @@ namespace Components::Remix
 		stats.bakedStaticModels = bakedCount;
 
 		Device::NoteFrameEvent("static models baked");
-		Log() << "remix: baked " << bakedCount << " of " << modelCount << " static models (up to " << maxBakedModelVertices
+		Log() << "remix: baked " << bakedCount << " of " << modelCount << " static models (up to " << largestShared
 			  << " vertices each) into " << staticModelBatches.size() << " material batches, " << vertexCursor
 			  << " vertices; bigger props stay drawn per instance";
 	}
@@ -3431,7 +3553,7 @@ namespace Components::Remix
 			device->SetTransform(D3DTS_WORLD, &identity);
 			device->SetStreamSource(0, staticBatchVertexBuffer, 0, static_cast<UINT>(sizeof(WorldVertex)));
 			device->SetIndices(staticBatchIndexBuffer);
-			DrawBatchRanges(device, *staticBatch);
+			DrawPropChunks(device, *staticBatch, true);
 
 			++groupDraws;
 			++stats.staticBatchDraws;
@@ -7458,7 +7580,14 @@ namespace Components::Remix
 				device->SetRenderState(D3DRS_TEXTUREFACTOR, neonColour);
 			}
 
-			DrawBatchRanges(device, batch);
+			if (&batches == &staticModelBatches)
+			{
+				DrawPropChunks(device, batch, false);
+			}
+			else
+			{
+				DrawBatchRanges(device, batch);
+			}
 
 			batch.drawnScene = sceneNumber;
 			++drawn;
@@ -7492,6 +7621,12 @@ namespace Components::Remix
 		}
 
 		unsigned drawn = 0;
+		ViewCone view;
+		const bool hasView = TryGetViewCone(view);
+		std::uintptr_t boundMaterial = 0;
+		std::uintptr_t boundSurface = 0;
+		const ModelBuffers* buffers = nullptr;
+		bool isMaterialReady = false;
 
 		for (const StaticSurfaceRecord& record : bigPropRecords)
 		{
@@ -7500,28 +7635,55 @@ namespace Components::Remix
 				continue;
 			}
 
-			BatchDrawState drawState;
+			const std::uintptr_t drawInst = drawInsts + record.instance * Iw4::smodelDrawInstStride;
+			float origin[3];
+			std::memcpy(origin, reinterpret_cast<const void*>(drawInst + Iw4::smodelDrawInstOrigin), sizeof(origin));
 
-			if (!TryGetMaterialDrawState(record.material, drawState))
+			if (hasView && !IsPropNeeded(view, origin, record.radius, propReach))
 			{
 				continue;
 			}
 
-			IDirect3DTexture9* colorMap = TryGetColorMap(record.material);
-			const ModelBuffers* buffers = TryGetModelBuffers(device, record.surface, record.material);
+			// The records are sorted, so copies of a model only differ in where they stand.
+			if (record.material != boundMaterial)
+			{
+				BatchDrawState drawState;
+				IDirect3DTexture9* colorMap = TryGetColorMap(record.material);
+				boundMaterial = record.material;
+				boundSurface = 0;
+				isMaterialReady = colorMap && TryGetMaterialDrawState(record.material, drawState);
 
-			if (!colorMap || !buffers)
+				if (isMaterialReady)
+				{
+					device->SetTexture(0, colorMap);
+					ApplyDrawState(device, drawState);
+				}
+			}
+
+			if (!isMaterialReady)
 			{
 				continue;
 			}
 
-			const D3DMATRIX placement = StaticModelMatrix(drawInsts + record.instance * Iw4::smodelDrawInstStride);
+			if (record.surface != boundSurface)
+			{
+				boundSurface = record.surface;
+				buffers = TryGetModelBuffers(device, record.surface, record.material);
 
-			device->SetTexture(0, colorMap);
-			ApplyDrawState(device, drawState);
+				if (buffers)
+				{
+					device->SetStreamSource(0, buffers->vertexBuffer, 0, static_cast<UINT>(sizeof(WorldVertex)));
+					device->SetIndices(buffers->indexBuffer);
+				}
+			}
+
+			if (!buffers)
+			{
+				continue;
+			}
+
+			const D3DMATRIX placement = StaticModelMatrix(drawInst);
 			device->SetTransform(D3DTS_WORLD, &placement);
-			device->SetStreamSource(0, buffers->vertexBuffer, 0, static_cast<UINT>(sizeof(WorldVertex)));
-			device->SetIndices(buffers->indexBuffer);
 			DrawWetIndexed(device, 0, 0, buffers->vertexCount, 0, buffers->triCount);
 			++drawn;
 		}

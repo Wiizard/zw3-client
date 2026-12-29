@@ -1364,6 +1364,26 @@ namespace Components::Remix
 		return true;
 	}
 
+	bool TryGetViewCone(ViewCone& view)
+	{
+		if (!hasSceneMatrices || !hasCameraOrigin)
+		{
+			return false;
+		}
+
+		// Clip w grows towards the front, whichever way the view's third axis points.
+		const float side = sceneProjection.m[2][3] < 0.0f ? -1.0f : 1.0f;
+
+		for (int axis = 0; axis < 3; ++axis)
+		{
+			view.origin[axis] = cameraOrigin[axis];
+			view.forward[axis] = side * sceneView.m[axis][2];
+		}
+
+		view.halfAngle = ViewHalfAngle(sceneProjection.m[0][0], sceneProjection.m[1][1]);
+		return true;
+	}
+
 	bool TryGetCameraOrigin(float* origin)
 	{
 		if (!hasCameraOrigin)

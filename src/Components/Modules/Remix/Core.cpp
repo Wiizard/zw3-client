@@ -108,6 +108,7 @@ namespace Components::Remix::Core
 		{ "remix_body_shadow", &Config::remixPlayerBodyShadow },
 		{ "remix_view_culling", &Config::remixViewCulling },
 		{ "remix_draw_distance", &Config::remixDrawDistance },
+		{ "remix_prop_reach", &Config::remixPropReach },
 		{ "remix_grade", &Config::remixMapGrade },
 		{ "remix_grade_strength", &Config::remixMapGradeStrength },
 		{ "remix_draw_effects", &Config::remixDrawEffects },

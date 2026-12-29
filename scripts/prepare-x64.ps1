@@ -6,6 +6,9 @@ $root = Split-Path -Parent $PSScriptRoot
 $buildDirectory = Join-Path $root 'build'
 New-Item -ItemType Directory -Force -Path $buildDirectory | Out-Null
 
+# Optional: Discord friends are left out when this finds nothing.
+& (Join-Path $PSScriptRoot 'get-discord-sdk.ps1')
+
 # Preserve the familiar build/zw3.sln entry point while referencing the x64 projects.
 $solution = [System.IO.File]::ReadAllText((Join-Path $root 'zw3.sln'))
 $solution = $solution.Replace('"projects\', '"..\projects\')

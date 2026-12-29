@@ -5,6 +5,7 @@
 #include "RawMouse.hpp"
 #include "Events.hpp"
 #include "FastFiles.hpp"
+#include "Friends.hpp"
 #include "Gamepad.hpp"
 #include "LobbyScene.hpp"
 #include "Logger.hpp"
@@ -309,6 +310,11 @@ namespace Components
 		if (raw.data.mouse.usButtonFlags & RI_MOUSE_WHEEL)
 		{
 			const SHORT delta = static_cast<SHORT>(raw.data.mouse.usButtonData);
+
+			if (delta != 0)
+			{
+				Friends::OnMouseWheel(delta > 0 ? -1 : 1);
+			}
 
 			if (delta > 0)
 			{

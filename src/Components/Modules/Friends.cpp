@@ -13,6 +13,7 @@
 #include "Command.hpp"
 #include "Dedicated.hpp"
 #include "Discord.hpp"
+#include "DiscordSocial.hpp"
 #include "Events.hpp"
 #include "FileSystem.hpp"
 #include "Gamepad.hpp"
@@ -233,6 +234,12 @@ namespace Components
 		bool isRankKnown = false;
 		int rankLevel = 0;
 		int rankPrestige = 0;
+		// On the player's Discord friends list; only there when they aren't a ZW3
+		// friend too.
+		bool isDiscordFriend = false;
+		bool isDiscordOnly = false;
+		// Discord shows a Discord-only friend playing ZW3.
+		bool isPlayingUnlisted = false;
 	};
 
 	struct IncomingFriendRequest
@@ -305,6 +312,34 @@ namespace Components
 	static std::optional<IncomingPartyInvite> currentPartyInvite;
 	static std::string lastHandledPartyInvite;
 	static unsigned int currentSocialFriend = 0;
+
+	// What the friends menu lists: the roster above plus Discord friends, after
+	// the filter and search. currentSocialFriend is a row of this.
+	enum SocialFilter
+	{
+		SOCIAL_FILTER_ALL,
+		SOCIAL_FILTER_ZW3,
+		SOCIAL_FILTER_DISCORD,
+	};
+
+	static std::vector<SocialFriend> socialShown;
+	static std::vector<SocialFriend> discordRows;
+	static unsigned int discordRowsRevision = 0;
+	static int socialFilter = SOCIAL_FILTER_ALL;
+	static std::string socialSearch;
+	static int socialShownOnline = 0;
+
+	// Discord friends (ui_social_discord). Unavailable without Discord's Social
+	// SDK, and then the menu shows nothing about them.
+	enum class DiscordLink
+	{
+		Unavailable,
+		NotConnected,
+		Waiting,
+		Connected,
+	};
+
+	static std::atomic<DiscordLink> discordLink = DiscordLink::Unavailable;
 	static unsigned int currentIncomingRequest = 0;
 
 	static std::string SafeSocialText(const std::string& value, const std::size_t maxLength)
@@ -885,6 +920,11 @@ namespace Components
 	// idle in ZW3, do not disturb in ZW3, on Discord but not in ZW3, offline.
 	static int SocialFriendGroup(const SocialFriend& user)
 	{
+		if (user.isPlayingUnlisted)
+		{
+			return 2;
+		}
+
 		if (!user.online)
 		{
 			return user.presence != SocialPresence::Offline ? 5 : 6;
@@ -912,6 +952,16 @@ namespace Components
 	// dot already says online, idle or do not disturb, so this never repeats it.
 	static std::string SocialActivityLine(const SocialFriend& user)
 	{
+		if (user.isDiscordOnly)
+		{
+			if (user.isPlayingUnlisted)
+			{
+				return user.activityDetail.empty() ? std::string("In ZW3") : user.activityDetail;
+			}
+
+			return SocialPresenceName(user.presence);
+		}
+
 		if (!user.online)
 		{
 			if (user.status == "UNAVAILABLE")
@@ -983,6 +1033,129 @@ namespace Components
 		const auto rightName = TextRenderer::StripColors(right.displayName);
 		const int byName = _stricmp(leftName.c_str(), rightName.c_str());
 		return byName == 0 ? left.id < right.id : byName < 0;
+	}
+
+	static std::string NormalizeAvatarUrl(std::string url);
+
+	static void RefreshDiscordRows()
+	{
+		const auto revision = DiscordSocial::GetRevision();
+
+		if (revision == discordRowsRevision)
+		{
+			return;
+		}
+
+		discordRowsRevision = revision;
+		discordRows.clear();
+
+		for (const auto& entry : DiscordSocial::GetFriends())
+		{
+			SocialFriend user;
+			user.id = "discord:" + entry.id;
+			user.discordId = entry.id;
+			user.displayName = SafeSocialText(TextRenderer::StripColors(entry.name), 48);
+			user.activityDetail = SafeSocialText(TextRenderer::StripColors(entry.activity), 64);
+			user.avatarUrl = NormalizeAvatarUrl(entry.avatarUrl);
+			user.isPresenceFromDiscord = true;
+			user.isDiscordFriend = true;
+			user.isDiscordOnly = true;
+			user.isPlayingUnlisted = entry.isInZW3;
+
+			switch (entry.presence)
+			{
+			case 0: user.presence = SocialPresence::Online; break;
+			case 1: user.presence = SocialPresence::Idle; break;
+			case 2: user.presence = SocialPresence::DoNotDisturb; break;
+			default: user.presence = SocialPresence::Offline; break;
+			}
+
+			if (user.displayName.empty())
+			{
+				user.displayName = "Discord user";
+			}
+
+			discordRows.emplace_back(std::move(user));
+		}
+	}
+
+	static bool IsSocialSearchMatch(const SocialFriend& user, const std::string& search)
+	{
+		return search.empty() || ToLowerAscii(TextRenderer::StripColors(user.displayName)).find(search) != std::string::npos;
+	}
+
+	// Call with socialMutex held after the roster, the Discord friends, the
+	// filter or the search changed. Keeps the same friend selected.
+	static void RebuildSocialShown()
+	{
+		RefreshDiscordRows();
+
+		const auto selectedId = currentSocialFriend < socialShown.size() ? socialShown[currentSocialFriend].id : std::string{};
+		auto everyone = socialFriends;
+		std::unordered_map<std::string, std::size_t> byDiscordId;
+
+		for (std::size_t index = 0; index < everyone.size(); ++index)
+		{
+			if (!everyone[index].discordId.empty())
+			{
+				byDiscordId.emplace(everyone[index].discordId, index);
+			}
+		}
+
+		// Someone who is a friend in both places is one row, with their ZW3 details.
+		for (const auto& row : discordRows)
+		{
+			const auto known = byDiscordId.find(row.discordId);
+
+			if (known == byDiscordId.end())
+			{
+				everyone.push_back(row);
+				continue;
+			}
+
+			auto& user = everyone[known->second];
+			user.isDiscordFriend = true;
+
+			if (user.avatarUrl.empty())
+			{
+				user.avatarUrl = row.avatarUrl;
+			}
+
+			// Discord itself is fresher than what the backend relays.
+			if (!user.online || row.presence != SocialPresence::Offline)
+			{
+				user.presence = row.presence;
+			}
+		}
+
+		socialShownOnline = static_cast<int>(std::ranges::count_if(everyone, IsSocialFriendVisible));
+
+		const auto search = ToLowerAscii(socialSearch);
+
+		std::erase_if(everyone, [&search](const SocialFriend& user)
+		{
+			if (!IsSocialSearchMatch(user, search))
+			{
+				return true;
+			}
+
+			switch (socialFilter)
+			{
+			case SOCIAL_FILTER_ZW3:
+				return user.isDiscordOnly;
+			case SOCIAL_FILTER_DISCORD:
+				return !user.isDiscordFriend;
+			default:
+				// Offline Discord friends would bury the list; a search still finds them.
+				return user.isDiscordOnly && search.empty() && !IsSocialFriendVisible(user);
+			}
+		});
+
+		std::ranges::sort(everyone, SocialFriendComesFirst);
+		socialShown = std::move(everyone);
+
+		const auto selected = std::ranges::find_if(socialShown, [&selectedId](const SocialFriend& user) { return user.id == selectedId; });
+		currentSocialFriend = selected == socialShown.end() ? 0 : static_cast<unsigned int>(std::distance(socialShown.begin(), selected));
 	}
 
 	static void SyncSocialListCursor(const float feeder, const unsigned int index)
@@ -1188,6 +1361,16 @@ namespace Components
 		}
 
 		std::lock_guard _(socialAvatarMutex);
+
+		// Scrolling through a very long Discord list must not use up the engine's
+		// materials; the rest show their initial.
+		constexpr std::size_t maxSocialAvatars = 256;
+
+		if (socialAvatars.size() >= maxSocialAvatars && !socialAvatars.contains(url))
+		{
+			return {};
+		}
+
 		const auto [entry, isNew] = socialAvatars.try_emplace(url);
 		auto& avatar = entry->second;
 
@@ -1332,6 +1515,13 @@ namespace Components
 	static unsigned int socialListOffset = 0;
 	static bool isSocialListFollowingSelection = true;
 
+	// The scrollbar is a column of small fixed pieces, because this menu can't
+	// move an item smoothly. The menu draws the ones the handle covers.
+	constexpr int socialScrollPieces = 28;
+	constexpr float socialScrollPieceHeight = 8.0f;
+	static int socialScrollHandleTop = 0;
+	static int socialScrollHandleSize = socialScrollPieces;
+
 	static int SocialPresenceId(const SocialPresence presence)
 	{
 		switch (presence)
@@ -1353,23 +1543,32 @@ namespace Components
 		return user.rankPrestige < 8 ? std::format("prestige_{}", user.rankPrestige + 1) : std::string("skullicon");
 	}
 
-	// The roster is already sorted with everyone online first.
+	static int SocialSection(const SocialFriend& user)
+	{
+		const int group = SocialFriendGroup(user);
+		return group < 5 ? 0 : group - 4;
+	}
+
+	// The list is already sorted by section.
 	static std::vector<SocialListEntry> BuildSocialEntries()
 	{
+		static constexpr const char* titles[] = { "PLAYING ZW3", "ONLINE ON DISCORD", "OFFLINE" };
+
 		std::vector<SocialListEntry> entries;
-		const auto onlineCount = static_cast<std::size_t>(std::ranges::count_if(socialFriends, IsSocialFriendVisible));
-		const auto offlineCount = socialFriends.size() - onlineCount;
+		int counts[std::size(titles)]{};
+		int section = -1;
 
-		for (unsigned int index = 0; index < socialFriends.size(); ++index)
+		for (const auto& user : socialShown)
 		{
-			if (index == 0 && onlineCount > 0)
-			{
-				entries.push_back({ true, std::format("ONLINE{}{}", SocialSeparator(), onlineCount), 0 });
-			}
+			++counts[SocialSection(user)];
+		}
 
-			if (index == onlineCount && offlineCount > 0)
+		for (unsigned int index = 0; index < socialShown.size(); ++index)
+		{
+			if (const int next = SocialSection(socialShown[index]); next != section)
 			{
-				entries.push_back({ true, std::format("OFFLINE{}{}", SocialSeparator(), offlineCount), 0 });
+				section = next;
+				entries.push_back({ true, std::format("{}{}{}", titles[section], SocialSeparator(), counts[section]), 0 });
 			}
 
 			entries.push_back({ false, {}, index });
@@ -1425,6 +1624,7 @@ namespace Components
 			int presence = 3;
 			bool isSelected = false;
 			bool isJoinable = false;
+			bool isDiscordOnly = false;
 			std::string name;
 			std::string status;
 			std::string rank;
@@ -1440,15 +1640,17 @@ namespace Components
 					type = 1;
 					name = entry.header;
 				}
-				else if (entry.friendIndex < socialFriends.size())
+				else if (entry.friendIndex < socialShown.size())
 				{
-					const auto& user = socialFriends[entry.friendIndex];
+					const auto& user = socialShown[entry.friendIndex];
+					const bool isKnown = isCurrent || user.isDiscordOnly;
 					type = 2;
 					name = user.displayName;
 					id = user.id;
 					avatarUrl = user.avatarUrl;
-					status = isCurrent ? SocialActivityLine(user) : std::string("Reconnecting...");
-					presence = isCurrent ? SocialPresenceId(user.presence) : 3;
+					status = isKnown ? SocialActivityLine(user) : std::string("Reconnecting...");
+					presence = isKnown ? SocialPresenceId(user.presence) : 3;
+					isDiscordOnly = user.isDiscordOnly;
 					rank = user.isRankKnown ? std::to_string(user.rankLevel) : std::string{};
 					icon = SocialPrestigeIcon(user);
 					isSelected = entry.friendIndex == currentSocialFriend;
@@ -1464,6 +1666,7 @@ namespace Components
 			Dvar::Var(SocialRowDvar(row, "icon")).Set(icon);
 			Dvar::Var(SocialRowDvar(row, "selected")).Set(isSelected);
 			Dvar::Var(SocialRowDvar(row, "joinable")).Set(isJoinable);
+			Dvar::Var(SocialRowDvar(row, "discord")).Set(isDiscordOnly);
 			PublishSocialTile(std::format("ui_social_row{}", row), type == 2 ? name : std::string{}, id, avatarUrl);
 		}
 
@@ -1474,6 +1677,11 @@ namespace Components
 		Dvar::Var("ui_social_list_thumb").Set(thumb);
 		Dvar::Var("ui_social_list_scroll").Set(scroll);
 		Dvar::Var("ui_social_list_can_scroll").Set(canScroll);
+
+		socialScrollHandleSize = std::clamp(static_cast<int>(std::lround(thumb * socialScrollPieces)), 3, socialScrollPieces);
+		socialScrollHandleTop = static_cast<int>(std::lround(scroll * static_cast<float>(socialScrollPieces - socialScrollHandleSize)));
+		Dvar::Var("ui_social_list_handle_top").Set(socialScrollHandleTop);
+		Dvar::Var("ui_social_list_handle_end").Set(socialScrollHandleTop + socialScrollHandleSize);
 	}
 
 	static void RegisterSocialRowDvars()
@@ -1488,6 +1696,7 @@ namespace Components
 			Dvar::Register(KeepDvarName(SocialRowDvar(row, "icon")), "skullicon", Game::DVAR_NONE, "Friends card row prestige material");
 			Dvar::Register(KeepDvarName(SocialRowDvar(row, "selected")), false, Game::DVAR_NONE, "Friends card row is the selected friend");
 			Dvar::Register(KeepDvarName(SocialRowDvar(row, "joinable")), false, Game::DVAR_NONE, "Friends card row friend is joinable");
+			Dvar::Register(KeepDvarName(SocialRowDvar(row, "discord")), false, Game::DVAR_NONE, "Friends card row is a Discord friend who isn't a ZW3 friend");
 			RegisterSocialTile(std::format("ui_social_row{}", row));
 		}
 
@@ -1528,12 +1737,22 @@ namespace Components
 		}
 
 		Dvar::Register("ui_social_party_count", 1, 0, 64, Game::DVAR_NONE, "Friends menu party strip member count");
+		Dvar::Register("ui_social_discord", 0, 0, 3, Game::DVAR_NONE, "Discord friends: 0 unavailable, 1 not connected, 2 waiting for Discord, 3 connected");
+		Dvar::Register("ui_social_filter", 0, 0, 2, Game::DVAR_NONE, "Friends list filter: 0 all, 1 ZW3, 2 Discord");
+		Dvar::Register("ui_social_search", "", Game::DVAR_NONE, "Friends list search text");
+		Dvar::Register("ui_social_empty_text", "", Game::DVAR_NONE, "Shown when the friends list has no rows");
+		Dvar::Register("ui_social_selected_discord", false, Game::DVAR_NONE, "Selected friend is only a Discord friend");
+		Dvar::Register("ui_social_selected_discord_status", "", Game::DVAR_NONE, "Selected Discord friend's Discord status");
+		Dvar::Register("ui_social_selected_discord_zw3", "", Game::DVAR_NONE, "What the selected Discord friend is doing in ZW3");
+		Dvar::Register("ui_social_selected_discord_invite", false, Game::DVAR_NONE, "Selected friend can be invited through Discord");
 		Dvar::Register("ui_social_selected_last_online", "", Game::DVAR_NONE, "When the selected friend was last online in ZW3");
 		Dvar::Register("ui_social_selected_playing", "", Game::DVAR_NONE, "What the selected friend is playing, empty when not in ZW3");
 		Dvar::Register("ui_social_selected_level", "", Game::DVAR_NONE, "Selected friend's level");
 		Dvar::Register("ui_social_selected_prestige", "", Game::DVAR_NONE, "Selected friend's prestige");
 		Dvar::Register("ui_social_list_thumb", 1.0f, 0.0f, 1.0f, Game::DVAR_NONE, "Friends list scrollbar thumb size");
 		Dvar::Register("ui_social_list_scroll", 0.0f, 0.0f, 1.0f, Game::DVAR_NONE, "Friends list scroll position");
+		Dvar::Register("ui_social_list_handle_top", 0, 0, socialScrollPieces, Game::DVAR_NONE, "First scrollbar piece the handle covers");
+		Dvar::Register("ui_social_list_handle_end", 0, 0, socialScrollPieces, Game::DVAR_NONE, "First scrollbar piece below the handle");
 		Dvar::Register("ui_social_list_can_scroll", false, Game::DVAR_NONE, "Friends list has more rows than fit");
 		Dvar::Register("ui_social_selected_presence_id", 3, 0, 3, Game::DVAR_NONE, "Selected friend's status: 0 online, 1 idle, 2 do not disturb, 3 offline");
 		Dvar::Register("ui_social_selected_status", "", Game::DVAR_NONE, "Selected friend's status label");
@@ -1950,6 +2169,11 @@ namespace Components
 			bool invitable = false;
 			bool removable = false;
 			bool isSelected = false;
+			bool isDiscordOnly = false;
+			bool canInviteOnDiscord = false;
+			std::string emptyText;
+			std::string discordStatus;
+			std::string discordZw3;
 			std::string name;
 			std::string presence;
 			std::string activity;
@@ -1967,17 +2191,24 @@ namespace Components
 			{
 				std::lock_guard _(socialMutex);
 				PublishSocialRows(current);
-				total = static_cast<unsigned int>(socialFriends.size());
+				total = static_cast<unsigned int>(socialShown.size());
+				online = static_cast<unsigned int>(socialShownOnline);
+				emptyText = !socialSearch.empty() ? "No friends match your search."
+					: socialFilter == SOCIAL_FILTER_DISCORD ? "No Discord friends to show."
+					: "No friends yet. Add someone from the ADD FRIEND tab.";
 				for (const auto& user : socialFriends)
 				{
-					if (IsSocialFriendVisible(user)) ++online;
 					if (user.online) ++inGame;
 					if (SocialFriendGroup(user) == 0) ++joinableCount;
 				}
-				if (currentSocialFriend < socialFriends.size())
+				if (currentSocialFriend < socialShown.size())
 				{
-					const auto& user = socialFriends[currentSocialFriend];
+					const auto& user = socialShown[currentSocialFriend];
 					isSelected = true;
+					isDiscordOnly = user.isDiscordOnly;
+					canInviteOnDiscord = user.isDiscordFriend && !user.online && DiscordSocial::GetState() == DiscordSocial::State::Ready;
+					discordStatus = SocialPresenceName(user.presence);
+					discordZw3 = user.isPlayingUnlisted ? SocialActivityLine(user) : std::string("Not playing");
 					selection = currentSocialFriend;
 					name = user.displayName;
 					presence = SocialPresenceDot(user.presence) + " ^7" + SocialPresenceName(user.presence);
@@ -1996,7 +2227,7 @@ namespace Components
 						prestige = std::to_string(user.rankPrestige);
 					}
 					icon = SocialPrestigeIcon(user);
-					removable = !user.discordId.empty();
+					removable = !user.discordId.empty() && !user.isDiscordOnly;
 					invitable = user.online;
 					joinable = user.online && user.isJoinable && IsZwnetPartyId(user.zwnetPartyId);
 					if (joinable)
@@ -2021,7 +2252,7 @@ namespace Components
 					}
 				}
 			}
-			if (!current)
+			if (!current && !isDiscordOnly)
 			{
 				joinable = false;
 				presenceId = 3;
@@ -2033,7 +2264,7 @@ namespace Components
 			std::string summary = "FRIENDS UNAVAILABLE";
 			if (current)
 			{
-				summary = std::format("ONLINE - {}  |  IN ZW3 - {}  |  OFFLINE - {}", online, inGame, total - online);
+				summary = std::format("ONLINE - {}  |  IN ZW3 - {}", online, inGame);
 				if (joinableCount > 0)
 				{
 					summary = std::format("JOINABLE - {}  |  ", joinableCount) + summary;
@@ -2057,6 +2288,12 @@ namespace Components
 			Dvar::Var("ui_social_selected_icon").Set(icon);
 			Dvar::Var("ui_social_selected_removable").Set(removable);
 			Dvar::Var("ui_social_selected_joinable").Set(joinable);
+			Dvar::Var("ui_social_selected_discord").Set(isDiscordOnly);
+			Dvar::Var("ui_social_selected_discord_status").Set(discordStatus);
+			Dvar::Var("ui_social_selected_discord_zw3").Set(discordZw3);
+			Dvar::Var("ui_social_selected_discord_invite").Set(canInviteOnDiscord);
+			Dvar::Var("ui_social_empty_text").Set(emptyText);
+			Dvar::Var("ui_social_filter").Set(socialFilter);
 			Dvar::Var("ui_social_selected_invitable").Set(current && invitable);
 			Dvar::Var("ui_social_selected_join_reason").Set(reason);
 		}, Scheduler::Pipeline::MAIN);
@@ -2605,8 +2842,6 @@ namespace Components
 			}
 			SaveSocialLastSeen(hasSomeoneGoneOffline);
 
-			const auto selectedId = currentSocialFriend < socialFriends.size() ? socialFriends[currentSocialFriend].id : std::string{};
-
 			// Only changes after the first load are news; the first load is the baseline.
 			if (hasLoadedSocialRoster)
 			{
@@ -2637,15 +2872,7 @@ namespace Components
 				pendingOutgoingFriends.erase(user.guid);
 			}
 
-			if (socialFriends.empty())
-			{
-				currentSocialFriend = 0;
-			}
-			else
-			{
-				const auto selected = std::ranges::find_if(socialFriends, [&selectedId](const SocialFriend& user) { return user.id == selectedId; });
-				currentSocialFriend = selected == socialFriends.end() ? 0 : static_cast<unsigned int>(std::distance(socialFriends.begin(), selected));
-			}
+			RebuildSocialShown();
 		}
 		isSocialRosterCurrent = true;
 		hasLoadedSocialRoster = true;
@@ -2892,6 +3119,7 @@ namespace Components
 					user.isJoinable = false;
 					user.zwnetPartyId.clear();
 				}
+				RebuildSocialShown();
 			}
 			PublishSocialRosterState();
 		}
@@ -2951,7 +3179,7 @@ namespace Components
 	static unsigned int GetSocialFriendCount()
 	{
 		std::lock_guard _(socialMutex);
-		return static_cast<unsigned int>(socialFriends.size());
+		return static_cast<unsigned int>(socialShown.size());
 	}
 
 	static const char* GetSocialFriendText(const unsigned int index, const int column)
@@ -2961,12 +3189,12 @@ namespace Components
 		{
 			std::lock_guard _(socialMutex);
 
-			if (index >= socialFriends.size())
+			if (index >= socialShown.size())
 			{
 				return "";
 			}
 
-			const auto& user = socialFriends[index];
+			const auto& user = socialShown[index];
 
 			// Columns: status dot, name, live activity, rank.
 			switch (column)
@@ -3003,7 +3231,7 @@ namespace Components
 		{
 			std::lock_guard _(socialMutex);
 
-			if (index < socialFriends.size())
+			if (index < socialShown.size())
 			{
 				currentSocialFriend = index;
 				isSocialListFollowingSelection = true;
@@ -3095,12 +3323,12 @@ namespace Components
 	{
 		std::lock_guard _(socialMutex);
 
-		if (currentSocialFriend >= socialFriends.size())
+		if (currentSocialFriend >= socialShown.size())
 		{
 			return std::nullopt;
 		}
 
-		return socialFriends[currentSocialFriend];
+		return socialShown[currentSocialFriend];
 	}
 
 	static std::optional<IncomingFriendRequest> SelectedIncomingRequest()
@@ -3430,6 +3658,506 @@ namespace Components
 		}
 
 		isPartyInvitePollBusy = false;
+	}
+
+	static bool IsJoinCapabilitySecret(const std::string& secret)
+	{
+		constexpr std::string_view prefix = "zwnet-cap:";
+
+		return secret.starts_with(prefix) && secret.size() == prefix.size() + 43
+			&& std::ranges::all_of(secret.substr(prefix.size()), [](const unsigned char character)
+			{
+				return std::isalnum(character) != 0 || character == '-' || character == '_';
+			});
+	}
+
+	// The player's ZW3 party with the wanted privacy, made if there isn't one.
+	// Empty with a message for the player when that failed. Not on the main thread.
+	static std::string PrepareOwnParty(const std::string& visibility, std::string& failure)
+	{
+		auto party = SocialApiRequest("GET", "/zwnet/parties/current");
+
+		if (!party || party->is_null())
+		{
+			party = SocialApiRequest("POST", "/zwnet/parties/create", { { "visibility", visibility } }, true);
+		}
+
+		if (!party || !party->is_object())
+		{
+			failure = SocialFailure("A party could not be created or loaded.");
+			return {};
+		}
+
+		auto partyId = SocialJsonString(*party, "id");
+
+		if (partyId.empty())
+		{
+			partyId = SocialJsonString(*party, "partyId");
+		}
+
+		if (!IsSocialPartyId(partyId))
+		{
+			failure = "The party response was invalid.";
+			return {};
+		}
+
+		auto currentVisibility = SocialJsonString(*party, "visibility");
+
+		if (currentVisibility.empty())
+		{
+			currentVisibility = "OPEN";
+		}
+
+		if (currentVisibility != visibility)
+		{
+			const auto updated = SocialApiRequest("POST", "/zwnet/parties/" + partyId + "/set-visibility", { { "visibility", visibility } }, true);
+
+			if (!updated || !updated->is_object() || updated->contains("error"))
+			{
+				failure = SocialFailure("The party privacy setting could not be synchronized.");
+				return {};
+			}
+		}
+
+		return partyId;
+	}
+
+	// ---- Discord friends ---------------------------------------------------
+	// Main thread.
+	static void SendDiscordInvite(const std::string& discordId, const std::string& partyId, const std::string& joinSecret)
+	{
+		SetSocialUi("Sending the invite...", false);
+
+		Discord::InviteFriend(discordId, partyId, joinSecret, [](const bool isSent)
+		{
+			SetSocialUi(isSent ? "Invite sent on Discord." : "Discord couldn't send the invite. Try again in a moment.", false);
+		});
+	}
+
+	static void InviteThroughDiscord(const SocialFriend& user)
+	{
+		switch (Discord::GetInviteTarget())
+		{
+		case Discord::InviteTarget::Current:
+			SendDiscordInvite(user.discordId, {}, {});
+			return;
+		case Discord::InviteTarget::Closed:
+			SetSocialUi("Your party is closed. Open it to invite someone.", false);
+			return;
+		case Discord::InviteTarget::Full:
+			SetSocialUi("Your party is full.", false);
+			return;
+		default:
+			break;
+		}
+
+		const std::string visibility = SocialPartyVisibilityName(std::clamp(Dvar::Var("partyPrivacy").Get<int>(), 0, 2));
+
+		if (visibility == "CLOSED")
+		{
+			SetSocialUi("Your party is closed. Open it to invite someone.", false);
+			return;
+		}
+
+		RunSocialTask("Preparing the invite...", [discordId = user.discordId, playerId = user.isDiscordOnly ? std::string{} : user.id, visibility]() -> std::string
+		{
+			std::string failure;
+			const auto partyId = PrepareOwnParty(visibility, failure);
+
+			if (partyId.empty())
+			{
+				return failure;
+			}
+
+			if (!IsZwnetPartyId(partyId))
+			{
+				return "The party response was invalid.";
+			}
+
+			std::string joinSecret = "zwnet:" + partyId;
+
+			if (visibility != "OPEN")
+			{
+				// The backend can only let someone it knows into an invite-only party.
+				std::optional<nlohmann::json> response;
+
+				if (IsPublicGuid(playerId))
+				{
+					response = SocialApiRequest("POST", "/zwnet/parties/" + partyId + "/join-capability", { { "player_id", playerId } });
+				}
+
+				joinSecret = response ? SocialJsonString(*response, "join_secret") : std::string{};
+
+				if (!IsJoinCapabilitySecret(joinSecret))
+				{
+					return "Set your party to Open to invite Discord friends.";
+				}
+			}
+
+			Scheduler::Once([discordId, partyId, joinSecret]
+			{
+				if (isSocialActive)
+				{
+					SendDiscordInvite(discordId, partyId, joinSecret);
+				}
+			}, Scheduler::Pipeline::MAIN);
+
+			return "Sending the invite...";
+		});
+	}
+
+	// The Discord sign-in is kept on this PC, encrypted for this Windows user, and
+	// only ever sent to Discord. Everything below runs on the main thread.
+	static std::optional<DiscordSocial::Tokens> discordTokens;
+	static bool isDiscordRenewing = false;
+	static int discordRenewFailures = 0;
+	static std::chrono::steady_clock::time_point discordWaitUntil;
+
+	static std::string DiscordSessionPath()
+	{
+		return (FileSystem::GetAppdataPath() / "discord.session").string();
+	}
+
+	static void StoreDiscordTokens()
+	{
+		if (!discordTokens)
+		{
+			std::error_code ignored;
+			std::filesystem::remove(DiscordSessionPath(), ignored);
+			return;
+		}
+
+		auto plain = nlohmann::json{ { "access", discordTokens->access }, { "refresh", discordTokens->refresh }, { "expires_at", discordTokens->expiresAt } }.dump();
+		DATA_BLOB input{ static_cast<DWORD>(plain.size()), reinterpret_cast<BYTE*>(plain.data()) };
+		DATA_BLOB output{};
+
+		if (CryptProtectData(&input, L"ZW3 Discord friends", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output))
+		{
+			Utils::IO::WriteFile(DiscordSessionPath(), std::string(reinterpret_cast<char*>(output.pbData), output.cbData));
+			LocalFree(output.pbData);
+		}
+
+		SecureZeroMemory(plain.data(), plain.size());
+	}
+
+	static void LoadDiscordTokens()
+	{
+		const auto encrypted = Utils::IO::ReadFile(DiscordSessionPath());
+
+		if (encrypted.empty())
+		{
+			return;
+		}
+
+		DATA_BLOB input{ static_cast<DWORD>(encrypted.size()), reinterpret_cast<BYTE*>(const_cast<char*>(encrypted.data())) };
+		DATA_BLOB output{};
+
+		if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output))
+		{
+			return;
+		}
+
+		std::string plain(reinterpret_cast<char*>(output.pbData), output.cbData);
+		SecureZeroMemory(output.pbData, output.cbData);
+		LocalFree(output.pbData);
+
+		const auto session = nlohmann::json::parse(plain, nullptr, false);
+		SecureZeroMemory(plain.data(), plain.size());
+
+		if (!session.is_object() || !session.contains("expires_at") || !session.at("expires_at").is_number_integer())
+		{
+			return;
+		}
+
+		DiscordSocial::Tokens tokens;
+		tokens.access = SocialJsonString(session, "access");
+		tokens.refresh = SocialJsonString(session, "refresh");
+		tokens.expiresAt = session.at("expires_at").get<std::int64_t>();
+
+		if (!tokens.access.empty() && !tokens.refresh.empty())
+		{
+			discordTokens = std::move(tokens);
+		}
+	}
+
+	static void UseDiscordTokens(DiscordSocial::Tokens tokens)
+	{
+		discordTokens = std::move(tokens);
+		discordRenewFailures = 0;
+		discordLink = DiscordLink::Connected;
+		StoreDiscordTokens();
+		DiscordSocial::Connect(discordTokens->access);
+	}
+
+	static void ForgetDiscordTokens()
+	{
+		discordTokens.reset();
+		discordLink = DiscordLink::NotConnected;
+		StoreDiscordTokens();
+		DiscordSocial::Disconnect();
+	}
+
+	// ---- Scrolling the friends list ----------------------------------------
+	constexpr int socialWheelRows = 2;
+	constexpr int mouseButton1 = 200;
+
+	static std::atomic_int pendingWheel = 0;
+	static std::atomic<std::int64_t> pendingWheelTime = 0;
+	static bool isSocialScrollHeld = false;
+	static float socialScrollHeldY = 0.0f;
+	static float socialScrollHeldOffset = 0.0f;
+
+	static std::int64_t SocialScrollClock()
+	{
+		return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+
+	static int SocialMaxOffset()
+	{
+		return std::max(0, static_cast<int>(BuildSocialEntries().size()) - socialVisibleRows);
+	}
+
+	// Moves the window without changing the selection. Main thread.
+	static void SetSocialListOffset(const int offset)
+	{
+		{
+			std::lock_guard _(socialMutex);
+			const auto next = static_cast<unsigned int>(std::clamp(offset, 0, SocialMaxOffset()));
+
+			if (next == socialListOffset)
+			{
+				return;
+			}
+
+			socialListOffset = next;
+			isSocialListFollowingSelection = false;
+		}
+
+		PublishSocialRosterState();
+	}
+
+	static void ScrollSocialList(const int rows)
+	{
+		int offset = 0;
+		{
+			std::lock_guard _(socialMutex);
+			offset = static_cast<int>(socialListOffset);
+		}
+
+		SetSocialListOffset(offset + rows);
+	}
+
+	// A press on the scrollbar: on the handle it takes hold of it, elsewhere the
+	// handle jumps there first.
+	static void GrabSocialScroll(const int piece)
+	{
+		int offset = 0;
+		{
+			std::lock_guard _(socialMutex);
+			offset = static_cast<int>(socialListOffset);
+
+			if (piece < socialScrollHandleTop || piece >= socialScrollHandleTop + socialScrollHandleSize)
+			{
+				const int travel = std::max(1, socialScrollPieces - socialScrollHandleSize);
+				const int top = std::clamp(piece - socialScrollHandleSize / 2, 0, travel);
+				offset = static_cast<int>(std::lround(static_cast<float>(top * SocialMaxOffset()) / static_cast<float>(travel)));
+			}
+		}
+
+		isSocialScrollHeld = true;
+		socialScrollHeldY = Game::uiContext->cursor.y;
+		socialScrollHeldOffset = static_cast<float>(offset);
+		SetSocialListOffset(offset);
+	}
+
+	void Friends::OnMouseWheel(const int direction)
+	{
+		pendingWheel += direction;
+		pendingWheelTime = SocialScrollClock();
+	}
+
+	// Main thread, every frame.
+	static void UpdateSocialScroll()
+	{
+		if (!isSocialScrollHeld && pendingWheel == 0)
+		{
+			return;
+		}
+
+		auto* const menu = Game::Menus_FindByName(Game::uiContext, "popup_friends");
+
+		if (!menu || !Game::Menu_IsVisible(Game::uiContext, menu))
+		{
+			isSocialScrollHeld = false;
+			pendingWheel = 0;
+			return;
+		}
+
+		// The menu gets the wheel first and clears this. Not every setup passes the
+		// wheel on to menus, so what is still here after a moment is scrolled now.
+		if (pendingWheel != 0 && SocialScrollClock() - pendingWheelTime >= 60)
+		{
+			ScrollSocialList(pendingWheel.exchange(0) * socialWheelRows);
+		}
+
+		if (!isSocialScrollHeld)
+		{
+			return;
+		}
+
+		if (!Game::playerKeys[0].keys[mouseButton1].down)
+		{
+			isSocialScrollHeld = false;
+			return;
+		}
+
+		float offset = socialScrollHeldOffset;
+		{
+			std::lock_guard _(socialMutex);
+			const float travel = static_cast<float>(std::max(1, socialScrollPieces - socialScrollHandleSize)) * socialScrollPieceHeight;
+			offset += (Game::uiContext->cursor.y - socialScrollHeldY) * static_cast<float>(SocialMaxOffset()) / travel;
+		}
+
+		SetSocialListOffset(static_cast<int>(std::lround(offset)));
+	}
+
+	void Friends::RenewDiscordToken()
+	{
+		if (!isSocialActive || !discordTokens || isDiscordRenewing)
+		{
+			return;
+		}
+
+		isDiscordRenewing = true;
+
+		DiscordSocial::Refresh(discordTokens->refresh, [refresh = discordTokens->refresh](std::optional<DiscordSocial::Tokens> tokens)
+		{
+			isDiscordRenewing = false;
+
+			// Disconnected, or connected again by hand, while Discord was answering.
+			if (!isSocialActive || !discordTokens || discordTokens->refresh != refresh)
+			{
+				return;
+			}
+
+			if (tokens)
+			{
+				UseDiscordTokens(std::move(*tokens));
+				return;
+			}
+
+			// Being offline must not lose the sign-in. If ZW3's own service answers
+			// and Discord still refuses, the player has to allow it again.
+			if (isSocialRosterCurrent && ++discordRenewFailures >= 3)
+			{
+				ForgetDiscordTokens();
+			}
+		});
+	}
+
+	static void ConnectDiscordFriends()
+	{
+		if (!DiscordSocial::IsRunning() || discordLink != DiscordLink::NotConnected)
+		{
+			return;
+		}
+
+		discordLink = DiscordLink::Waiting;
+		discordWaitUntil = std::chrono::steady_clock::now() + 2min;
+		SetSocialUi("Approve ZW3 in Discord or your browser.", false);
+
+		DiscordSocial::Authorize([](std::optional<DiscordSocial::Tokens> tokens)
+		{
+			if (!isSocialActive || discordLink != DiscordLink::Waiting)
+			{
+				return;
+			}
+
+			if (!tokens)
+			{
+				discordLink = DiscordLink::NotConnected;
+				SetSocialUi("Discord wasn't connected. Try again.", false);
+				return;
+			}
+
+			UseDiscordTokens(std::move(*tokens));
+			SetSocialUi("Discord friends connected.", false);
+		});
+	}
+
+	static void DisconnectDiscordFriends()
+	{
+		if (discordLink == DiscordLink::Connected)
+		{
+			ForgetDiscordTokens();
+			SetSocialUi("Discord friends disconnected.", false);
+		}
+	}
+
+	// Main thread, a few times a second.
+	static void UpdateDiscordFriends()
+	{
+		using clock = std::chrono::steady_clock;
+		static auto nextRequest = clock::time_point{};
+		const auto now = clock::now();
+
+		if (discordLink == DiscordLink::Waiting && now >= discordWaitUntil)
+		{
+			discordLink = DiscordLink::NotConnected;
+			DiscordSocial::CancelAuthorize();
+			SetSocialUi("Discord didn't answer. Try again.", false);
+		}
+
+		if (discordLink == DiscordLink::Unavailable && DiscordSocial::IsRunning())
+		{
+			LoadDiscordTokens();
+			discordLink = discordTokens ? DiscordLink::Connected : DiscordLink::NotConnected;
+		}
+
+		const auto state = DiscordSocial::GetState();
+
+		if (discordTokens && now >= nextRequest && (state == DiscordSocial::State::Off || state == DiscordSocial::State::Lost))
+		{
+			nextRequest = now + 60s;
+
+			// The saved sign-in lasts a week; renew it when it's nearly over or didn't work.
+			if (state == DiscordSocial::State::Off && discordTokens->expiresAt - std::time(nullptr) > 24 * 60 * 60)
+			{
+				DiscordSocial::Connect(discordTokens->access);
+			}
+			else
+			{
+				Friends::RenewDiscordToken();
+			}
+		}
+
+		Dvar::Var("ui_social_discord").Set(static_cast<int>(discordLink.load()));
+
+		const auto search = Dvar::Var("ui_social_search").Get<std::string>();
+		{
+			std::lock_guard _(socialMutex);
+			const bool isFilterStale = discordLink != DiscordLink::Connected && socialFilter != SOCIAL_FILTER_ALL;
+
+			if (search == socialSearch && !isFilterStale && DiscordSocial::GetRevision() == discordRowsRevision)
+			{
+				return;
+			}
+
+			if (search != socialSearch)
+			{
+				socialSearch = search;
+				isSocialListFollowingSelection = true;
+			}
+
+			if (isFilterStale)
+			{
+				socialFilter = SOCIAL_FILTER_ALL;
+			}
+
+			RebuildSocialShown();
+		}
+
+		PublishSocialRosterState();
 	}
 
 	static std::string JoinFriendParty(const std::string& playerId, bool* joined = nullptr)
@@ -3887,15 +4615,8 @@ namespace Components
 				if (response && response->is_object())
 				{
 					auto candidate = SocialJsonString(*response, "join_secret");
-					constexpr std::string_view prefix = "zwnet-cap:";
 
-					const bool isSecret = candidate.starts_with(prefix) && candidate.size() == prefix.size() + 43
-						&& std::ranges::all_of(candidate.substr(prefix.size()), [](const unsigned char character)
-						{
-							return std::isalnum(character) != 0 || character == '-' || character == '_';
-						});
-
-					if (isSecret)
+					if (IsJoinCapabilitySecret(candidate))
 					{
 						joinSecret = std::move(candidate);
 					}
@@ -4309,15 +5030,15 @@ namespace Components
 		// listbox cursor and scroll position in sync, so the menu knows the edges.
 		UIScript::Add("SocialFriendStep", [](const UIScript::Token& token)
 		{
-			const int step = std::clamp(token.Get<int>(), -1, 1);
+			const int step = std::clamp(token.Get<int>(), -socialVisibleRows, socialVisibleRows);
 			{
 				std::lock_guard _(socialMutex);
-				if (socialFriends.empty() || step == 0)
+				if (socialShown.empty() || step == 0)
 				{
 					return;
 				}
 
-				const auto last = static_cast<int>(socialFriends.size()) - 1;
+				const auto last = static_cast<int>(socialShown.size()) - 1;
 				currentSocialFriend = static_cast<unsigned int>(std::clamp(static_cast<int>(currentSocialFriend) + step, 0, last));
 				isSocialListFollowingSelection = true;
 			}
@@ -4351,19 +5072,39 @@ namespace Components
 			PublishSocialRosterState();
 		});
 
-		// Mouse wheel and scrollbar arrows: move the window without changing the selection.
-		UIScript::Add("SocialScroll", [](const UIScript::Token& token)
+		UIScript::Add("SocialFilter", [](const UIScript::Token& token)
 		{
-			const int step = std::clamp(token.Get<int>(), -socialVisibleRows, socialVisibleRows);
 			{
 				std::lock_guard _(socialMutex);
-				const auto entries = BuildSocialEntries();
-				const int maxOffset = std::max(0, static_cast<int>(entries.size()) - socialVisibleRows);
-				socialListOffset = static_cast<unsigned int>(std::clamp(static_cast<int>(socialListOffset) + step, 0, maxOffset));
-				isSocialListFollowingSelection = false;
+				socialFilter = std::clamp(token.Get<int>(), 0, 2);
+				socialListOffset = 0;
+				isSocialListFollowingSelection = true;
+				RebuildSocialShown();
 			}
 
 			PublishSocialRosterState();
+		});
+
+		UIScript::Add("ConnectDiscordFriends", [](const UIScript::Token&)
+		{
+			ConnectDiscordFriends();
+		});
+
+		UIScript::Add("DisconnectDiscordFriends", [](const UIScript::Token&)
+		{
+			DisconnectDiscordFriends();
+		});
+
+		// Mouse wheel, Page Up and Page Down.
+		UIScript::Add("SocialScroll", [](const UIScript::Token& token)
+		{
+			pendingWheel = 0;
+			ScrollSocialList(std::clamp(token.Get<int>(), -socialVisibleRows, socialVisibleRows));
+		});
+
+		UIScript::Add("SocialScrollGrab", [](const UIScript::Token& token)
+		{
+			GrabSocialScroll(std::clamp(token.Get<int>(), 0, socialScrollPieces - 1));
 		});
 
 		UIScript::Add("SocialRequestStep", [](const UIScript::Token& token)
@@ -4567,6 +5308,12 @@ namespace Components
 				return;
 			}
 
+			if (user->isDiscordOnly)
+			{
+				SetSocialUi("Discord friends can only be removed in Discord.", false);
+				return;
+			}
+
 			if (user->discordId.empty())
 			{
 				SetSocialUi("The Stats friend response has no removable Discord identity.", false);
@@ -4653,6 +5400,11 @@ namespace Components
 				SetSocialUi("Select a ZW3 friend first.", false);
 				return;
 			}
+			if (user->isDiscordFriend && !user->online)
+			{
+				InviteThroughDiscord(*user);
+				return;
+			}
 			if (!isSocialRosterCurrent || !user->online)
 			{
 				SetSocialUi(isSocialRosterCurrent ? "This friend is offline." : "Friend status is temporarily unavailable. Refresh and try again.", false);
@@ -4663,45 +5415,12 @@ namespace Components
 
 			RunSocialTask("Preparing party invitation...", [user, visibility]() -> std::string
 			{
-				auto party = SocialApiRequest("GET", "/zwnet/parties/current");
-
-				if (!party || party->is_null())
-				{
-					party = SocialApiRequest("POST", "/zwnet/parties/create", { { "visibility", visibility } }, true);
-				}
-
-				if (!party || !party->is_object())
-				{
-					return SocialFailure("A party could not be created or loaded.");
-				}
-
-				auto partyId = SocialJsonString(*party, "id");
+				std::string failure;
+				const auto partyId = PrepareOwnParty(visibility, failure);
 
 				if (partyId.empty())
 				{
-					partyId = SocialJsonString(*party, "partyId");
-				}
-
-				if (!IsSocialPartyId(partyId))
-				{
-					return "The party response was invalid.";
-				}
-
-				auto currentVisibility = SocialJsonString(*party, "visibility");
-
-				if (currentVisibility.empty())
-				{
-					currentVisibility = "OPEN";
-				}
-
-				if (currentVisibility != visibility)
-				{
-					const auto updated = SocialApiRequest("POST", "/zwnet/parties/" + partyId + "/set-visibility", { { "visibility", visibility } }, true);
-
-					if (!updated || !updated->is_object() || updated->contains("error"))
-					{
-						return SocialFailure("The party privacy setting could not be synchronized.");
-					}
+					return failure;
 				}
 
 				if (SocialApiRequest("POST", "/zwnet/parties/" + partyId + "/invite", { { "player_id", user->id } }, true))
@@ -4911,12 +5630,21 @@ namespace Components
 			}
 		}, Scheduler::Pipeline::MAIN, 1s);
 
+		Scheduler::Loop([]
+		{
+			if (isSocialActive)
+			{
+				UpdateSocialScroll();
+			}
+		}, Scheduler::Pipeline::MAIN);
+
 		// Quick, so the menu follows a sign-in as it happens.
 		Scheduler::Loop([]
 		{
 			if (isSocialActive)
 			{
 				PublishSocialAuthState();
+				UpdateDiscordFriends();
 			}
 		}, Scheduler::Pipeline::MAIN, 250ms);
 
@@ -5012,7 +5740,7 @@ namespace Components
 		{
 			Dvar::Register("ui_social_status_message", "ZW3 social is ready.", Game::DVAR_NONE, "Stable, non-technical status shown by the ZW3 social menu");
 			Dvar::Register("ui_social_invite_busy", false, Game::DVAR_NONE, "Prevents duplicate ZW3 social menu actions");
-			Dvar::Register("ui_social_friend_count", 0, 0, 512, Game::DVAR_NONE, "Authoritative friend roster size");
+			Dvar::Register("ui_social_friend_count", 0, 0, 4096, Game::DVAR_NONE, "Authoritative friend roster size");
 			Dvar::Register("ui_social_request_count", -1, -1, 128, Game::DVAR_NONE, "Incoming request count, or -1 when unavailable");
 			Dvar::Register("ui_social_auth", 0, 0, 3, Game::DVAR_NONE, "Friends menu sign-in state: 0 ready, 1 signing in, 2 sign-in required, 3 account link required");
 			Dvar::Register("ui_social_roster_current", false, Game::DVAR_NONE, "Friend roster has current data");
@@ -5022,12 +5750,12 @@ namespace Components
 			Dvar::Register("ui_social_selected_joinable",false,Game::DVAR_NONE,"Selected friend has a supported current join target");
 			Dvar::Register("ui_social_selected_invitable", false, Game::DVAR_NONE, "Selected friend is online and can receive a party invitation");
 			Dvar::Register("ui_social_selected_join_reason","Select a ZW3 friend first.",Game::DVAR_NONE,"Reason for the selected friend's join availability");
-			Dvar::Register("ui_social_selected_index", -1, -1, 512, Game::DVAR_NONE, "Roster row of the selected friend, or -1");
+			Dvar::Register("ui_social_selected_index", -1, -1, 4096, Game::DVAR_NONE, "Roster row of the selected friend, or -1");
 			Dvar::Register("ui_social_request_index", -1, -1, 128, Game::DVAR_NONE, "Row of the selected incoming friend request, or -1");
 			RegisterSocialRowDvars();
 			Dvar::Register("ui_social_selected_presence", "", Game::DVAR_NONE, "Selected friend's Discord-style status with its colored dot");
 			Dvar::Register("ui_social_selected_activity", "", Game::DVAR_NONE, "Selected friend's live activity line");
-			Dvar::Register("ui_social_online_count", 0, 0, 512, Game::DVAR_NONE, "Friends online in ZW3 or on Discord");
+			Dvar::Register("ui_social_online_count", 0, 0, 4096, Game::DVAR_NONE, "Friends online in ZW3 or on Discord");
 			Dvar::Register("ui_social_live_interval", 3, 2, 60, Game::DVAR_ARCHIVE, "Seconds between friend status refreshes while the friends menu is open");
 			Dvar::Register("cl_socialPresenceInterval", 30, 0, 600, Game::DVAR_ARCHIVE, "Seconds between background friend status refreshes outside a match, 0 to disable");
 			Dvar::Register("cl_socialNotifications", true, Game::DVAR_ARCHIVE, "Show a toast when a friend comes online or opens a joinable lobby");

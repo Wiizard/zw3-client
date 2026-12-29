@@ -45,6 +45,14 @@ foreach ($name in $artifacts)
 	Assert-X64Image $from
 }
 
+# Discord friends need Discord's own DLL next to zw3.dll. Builds without it leave them off.
+$discordSdk = Join-Path $source 'discord_partner_sdk.dll'
+if (Test-Path -LiteralPath $discordSdk -PathType Leaf)
+{
+	Assert-X64Image $discordSdk
+	$artifacts += 'discord_partner_sdk.dll'
+}
+
 $builtExe = Join-Path $source "zw3.exe"
 $iw4Exe = Join-Path $Target "iw4mp.exe"
 if (Test-Path -LiteralPath $builtExe -PathType Leaf)

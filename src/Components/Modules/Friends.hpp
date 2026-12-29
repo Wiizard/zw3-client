@@ -33,6 +33,12 @@ namespace Components
 
 		static void AuthorizeDiscordPartyJoin(const std::string& discordUserId, const std::string& partyId, std::function<void(std::optional<std::string>)> completion);
 
+		// Renews the player's Discord friends connection. Main thread.
+		static void RenewDiscordToken();
+
+		// A notch of the mouse wheel, 1 for down. Any thread.
+		static void OnMouseWheel(int direction);
+
 		static Dvar::Var ui_streamFriendly;
 		static Dvar::Var cl_anonymous;
 		static Dvar::Var cl_notifyFriendState;

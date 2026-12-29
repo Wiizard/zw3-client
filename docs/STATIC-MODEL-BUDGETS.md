@@ -46,6 +46,13 @@ patches. Raising map cull distances alone can increase pressure on all three.
   native double-buffer reuse rather than a guessed frame count or stack address.
   The total allocation is bounded at 128 MiB; allocation failures retain the
   original buffer and its original overflow warning.
+- Surfaces whose sort key differs from their pass (decals, lettering, blended
+  parts) wait in a second list of 128 or 256 entries on the stack of the pass.
+  When it was full the engine left the model out, so signs and small props of a
+  crowded view appeared only from nearby or at some angles. Its four producers
+  now ask `GrowDelayedStream` for room where they raised the warning; every
+  reader follows the entry pointer. A list grows to at most 65,536 entries, and
+  beyond that the original warning-free omission applies as before.
 
 Each patch group validates complete instruction bytes and every page permission
 before writing any instruction. An unsupported engine stays stock for that group.

@@ -14,9 +14,11 @@
 #include "FixedFunction.hpp"
 #include "Hook.hpp"
 #include "Iw4.hpp"
+#include "Look.hpp"
 #include "PatchCalls.hpp"
 #include "Read.hpp"
 #include "Scene.hpp"
+#include "SkyMaterialPolicy.hpp"
 
 namespace Components::Remix
 {
@@ -259,6 +261,12 @@ namespace Components::Remix
 		return isFlare;
 	}
 
+	static bool IsHiddenMoon(std::uintptr_t material)
+	{
+		const char* name = GetLookSettings().isConvertedMap ? ReadAt<const char*>(material) : nullptr;
+		return name && IsMoonSpriteMaterial(name);
+	}
+
 	static std::uintptr_t FindScriptRunEnd(std::uintptr_t cursor, std::uintptr_t end, ScriptEffectKind& kind)
 	{
 		const auto key = ReadAt<std::uint32_t>(cursor);
@@ -311,6 +319,16 @@ namespace Components::Remix
 			if (twin)
 			{
 				action = "hidden as a floating lamp flare";
+			}
+		}
+
+		else if (sceneDevice && IsHiddenMoon(material))
+		{
+			twin = TryGetIgnoredColorMapTwin(sceneDevice, material);
+
+			if (twin)
+			{
+				action = "hidden, the sky covers this moon";
 			}
 		}
 

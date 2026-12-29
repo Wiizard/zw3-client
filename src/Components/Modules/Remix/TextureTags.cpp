@@ -1649,7 +1649,16 @@ namespace Components::Remix
 
 			if (tag < 0 && entry.second.hasLeafUser && !entry.second.hasNonLeafUser && !entry.second.isCodeImage)
 			{
-				RegisterPbrSurfaceKind(entry.first, surfaceKindFoliage);
+				// The dark night trees of the Black Ops maps, and the tree walls behind them, would glow lime with light
+				// shining through them.
+				if (!GetLookSettings().isConvertedMap || IsNeonFoliage())
+				{
+					RegisterPbrSurfaceKind(entry.first, surfaceKindFoliage);
+				}
+				else
+				{
+					ForgetPbrFoliage(entry.first);
+				}
 
 				if (!entry.second.hasUnnamedLeafUser)
 				{

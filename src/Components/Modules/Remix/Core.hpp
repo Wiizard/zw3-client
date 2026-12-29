@@ -201,6 +201,7 @@ namespace Components::Remix::Core
 		bool remixSparseRendering = false;
 		float remixSparseRate = 0.5f;
 		bool remixSkyReprojected = false;
+		bool remixConvertedMap = false;
 		bool remixAutoLook = true;
 		bool remixHideLampFlares = true;
 		bool remixWeaponDepth = false;

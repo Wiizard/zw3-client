@@ -23,4 +23,10 @@ namespace Components::Remix
 		return contains(name, "water") || contains(name, "ocean") || contains(imageName, "water_ocean")
 			|| contains(imageName, "water_solid") || contains(imageName, "water_scrolling");
 	}
+
+	// The puddles of converted Black Ops 2 maps (smc_t6_env2_poolset_<hash>) have neither a colour nor a water texture.
+	inline bool IsConvertedPool(const std::string_view techniqueSet)
+	{
+		return techniqueSet.starts_with("smc_") && techniqueSet.find("_poolset") != std::string_view::npos;
+	}
 }

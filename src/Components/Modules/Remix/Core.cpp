@@ -220,6 +220,7 @@ namespace Components::Remix::Core
 		{ "remix_sparse_rendering", &Config::remixSparseRendering },
 		{ "remix_sparse_rate", &Config::remixSparseRate },
 		{ "remix_sky_reprojected", &Config::remixSkyReprojected },
+		{ "remix_converted_map", &Config::remixConvertedMap },
 		{ "remix_auto_look", &Config::remixAutoLook },
 		{ "remix_hide_lamp_flares", &Config::remixHideLampFlares },
 		{ "remix_weapon_depth", &Config::remixWeaponDepth },

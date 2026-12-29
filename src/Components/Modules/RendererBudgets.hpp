@@ -484,4 +484,169 @@ namespace Components::RendererBudgets
 		}
 		return Commit(patches);
 	}
+
+	// Surfaces whose sort key differs from their pass (decals, lettering, blended parts of
+	// static models) wait in a second list on the stack of the pass, 128 or 256 entries long.
+	struct DelayedStream
+	{
+		std::uint32_t lowestKey;
+		std::uint32_t padding;
+		std::uint64_t* entries;
+		std::uint32_t count;
+		std::uint32_t capacity;
+	};
+	static_assert(sizeof(DelayedStream) == 0x18 && offsetof(DelayedStream, entries) == 0x8
+		&& offsetof(DelayedStream, count) == 0x10 && offsetof(DelayedStream, capacity) == 0x14);
+
+	constexpr std::uint32_t delayedStreamLimit = 65536;
+	inline std::atomic_uint delayedStreamPeak = 0;
+
+	// Called when a list is full. Every reader follows the entry pointer, so the list may move.
+	// The storage is keyed by the list's place on this thread's stack: a pass that uses the same
+	// place again has already left the earlier one.
+	inline bool GrowDelayedStream(DelayedStream* stream)
+	{
+		thread_local std::map<const DelayedStream*, std::vector<std::uint64_t>> storage;
+
+		if (!stream->entries || stream->count != stream->capacity || stream->capacity >= delayedStreamLimit)
+		{
+			return false;
+		}
+
+		try
+		{
+			auto& entries = storage[stream];
+			const auto capacity = std::min<std::uint32_t>(std::max<std::uint32_t>(stream->capacity * 4, 2048), delayedStreamLimit);
+
+			if (stream->entries == entries.data())
+			{
+				entries.resize(capacity);
+			}
+			else
+			{
+				if (entries.size() < capacity) entries.resize(capacity);
+				std::memcpy(entries.data(), stream->entries, stream->count * sizeof(std::uint64_t));
+			}
+
+			stream->entries = entries.data();
+			stream->capacity = static_cast<std::uint32_t>(entries.size());
+		}
+		catch (const std::bad_alloc&)
+		{
+			return false;
+		}
+
+		auto peak = delayedStreamPeak.load();
+		while (peak < stream->capacity && !delayedStreamPeak.compare_exchange_weak(peak, stream->capacity)) {}
+		return true;
+	}
+
+	// Seats a call in place of the "too many delayed materials" warning of each producer. Carry
+	// clear means the list has room now, and the producer goes on with its append.
+	inline bool RaiseDelayedStreams()
+	{
+		struct Site { std::uintptr_t address; std::array<std::uint8_t, 10> stock; std::uint8_t append; std::uint8_t kind; };
+		const Site sites[] =
+		{
+			// jump distances from behind the two-byte jump to the append itself
+			{0x14005F438, {0xb9,0x10,0x00,0x00,0x00,0xe8,0x9e,0xf6,0xfd,0xff}, 8, 0},
+			{0x14005F72B, {0xb9,0x10,0x00,0x00,0x00,0xe8,0xab,0xf3,0xfd,0xff}, 8, 1},
+			{0x14005FA6D, {0xb9,0x10,0x00,0x00,0x00,0xe8,0x69,0xf0,0xfd,0xff}, 8, 2},
+			{0x14005FADF, {0xb9,0x10,0x00,0x00,0x00,0xe8,0xf7,0xef,0xfd,0xff}, 5, 3},
+		};
+		for (const auto& site : sites)
+		{
+			if (!Utils::Hook::MatchesBytes(site.address, site.stock.data(), site.stock.size())) return false;
+		}
+
+		// lea rcx, <list> for each producer, whose registers hold the pass in different places
+		const std::vector<std::uint8_t> lists[] =
+		{
+			{0x48,0x8d,0x4e,0x48},             // [rsi+48h]
+			{0x49,0x8d,0x4c,0xcd,0x48},        // [r13+rcx*8+48h]
+			{0x48,0x8d,0x4d,0x48},             // [rbp+48h]
+			{0x48,0x8d,0x48,0x30},             // [rax+30h]
+		};
+		constexpr std::size_t stubBytes = 256;
+		auto* const code = static_cast<std::uint8_t*>(Utils::Hook::AllocateDataNear(sites[0].address, stubBytes * std::size(sites)));
+		if (!code) return false;
+
+		std::vector<Patch> patches;
+		for (const auto& site : sites)
+		{
+			std::vector<std::uint8_t> stub =
+			{
+				0x55,                               // push rbp
+				0x50, 0x51, 0x52,                   // push rax, rcx, rdx
+				0x41,0x50, 0x41,0x51,               // push r8, r9
+				0x41,0x52, 0x41,0x53,               // push r10, r11
+			};
+			stub.insert(stub.end(), lists[site.kind].begin(), lists[site.kind].end());
+			const auto target = reinterpret_cast<std::uintptr_t>(&GrowDelayedStream);
+			const std::uint8_t middle[] =
+			{
+				0x48,0x89,0xe5,                     // mov rbp, rsp
+				0x48,0x81,0xec,0x80,0x00,0x00,0x00, // sub rsp, 80h
+				0x48,0x83,0xe4,0xf0,                // and rsp, -16
+				0x0f,0x29,0x44,0x24,0x20,           // movaps [rsp+20h], xmm0
+				0x0f,0x29,0x4c,0x24,0x30,           // movaps [rsp+30h], xmm1
+				0x0f,0x29,0x54,0x24,0x40,           // movaps [rsp+40h], xmm2
+				0x0f,0x29,0x5c,0x24,0x50,           // movaps [rsp+50h], xmm3
+				0x0f,0x29,0x64,0x24,0x60,           // movaps [rsp+60h], xmm4
+				0x0f,0x29,0x6c,0x24,0x70,           // movaps [rsp+70h], xmm5
+				0x48,0xb8,                          // mov rax, GrowDelayedStream
+			};
+			stub.insert(stub.end(), std::begin(middle), std::end(middle));
+			const auto* const raw = reinterpret_cast<const std::uint8_t*>(&target);
+			stub.insert(stub.end(), raw, raw + sizeof(target));
+			const std::uint8_t tail[] =
+			{
+				0xff,0xd0,                          // call rax
+				0x3c,0x01,                          // cmp al, 1 (carry set when it did not grow)
+				0x0f,0x28,0x44,0x24,0x20,           // movaps xmm0..xmm5 back
+				0x0f,0x28,0x4c,0x24,0x30,
+				0x0f,0x28,0x54,0x24,0x40,
+				0x0f,0x28,0x5c,0x24,0x50,
+				0x0f,0x28,0x64,0x24,0x60,
+				0x0f,0x28,0x6c,0x24,0x70,
+				0x48,0x8d,0x65,0x00,                // lea rsp, [rbp]
+				0x41,0x5b, 0x41,0x5a,               // pop r11, r10
+				0x41,0x59, 0x41,0x58,               // pop r9, r8
+				0x5a, 0x59, 0x58,                   // pop rdx, rcx, rax
+				0x5d,                               // pop rbp
+				0xc3,                               // ret
+			};
+			stub.insert(stub.end(), std::begin(tail), std::end(tail));
+			if (stub.size() > stubBytes)
+			{
+				VirtualFree(code, 0, MEM_RELEASE);
+				return false;
+			}
+			auto* const place = code + site.kind * stubBytes;
+			std::memcpy(place, stub.data(), stub.size());
+
+			// call stub; jnc append; nop
+			const auto distance = reinterpret_cast<std::int64_t>(place) - static_cast<std::int64_t>(Utils::Hook::Rebase(site.address) + 5);
+			if (distance < INT32_MIN || distance > INT32_MAX)
+			{
+				VirtualFree(code, 0, MEM_RELEASE);
+				return false;
+			}
+			const auto call = static_cast<std::uint32_t>(static_cast<std::int32_t>(distance));
+			const std::uint8_t bytes[] = {0xe8, std::uint8_t(call), std::uint8_t(call >> 8), std::uint8_t(call >> 16), std::uint8_t(call >> 24),
+				0x73, site.append, 0x90, 0x90, 0x90};
+			for (std::size_t i = 0; i < std::size(bytes); ++i)
+			{
+				patches.push_back({site.address + i, {site.stock[i]}, 0, bytes[i], 1});
+			}
+		}
+		DWORD protection;
+		if (!VirtualProtect(code, stubBytes * std::size(sites), PAGE_EXECUTE_READ, &protection)
+			|| !FlushInstructionCache(GetCurrentProcess(), code, stubBytes * std::size(sites)) || !Commit(patches))
+		{
+			VirtualFree(code, 0, MEM_RELEASE);
+			return false;
+		}
+		return true;
+	}
 }

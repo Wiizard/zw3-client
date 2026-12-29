@@ -2297,6 +2297,11 @@ namespace Components
 			}
 			Logger::Print("renderer budgets: model command records {}, applied {}\n",
 				RenderBudgetPolicy::modelCommandSlots, commandsRaised);
+			// a large map fills the lists of model surfaces, and the engine then leaves models out
+			const bool materialsRaised = RendererBudgets::RaiseMaterialStreams();
+			const bool delayedRaised = RendererBudgets::RaiseDelayedStreams();
+			Logger::Print("renderer budgets: static model materials applied {}, delayed materials applied {}\n",
+				materialsRaised, delayedRaised);
 		}
 
 

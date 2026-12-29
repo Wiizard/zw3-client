@@ -95,7 +95,9 @@ namespace Components
 	constexpr std::uintptr_t PMem_Init_SizeStore = 0x14028AB91;
 	static const std::uint8_t sizeArg[] = { 0xBA, 0x00, 0x00, 0xC0, 0x12 };
 	static const std::uint8_t sizeStore[] = { 0xC7, 0x05, 0xE9, 0xD1, 0x47, 0x06, 0x00, 0x00, 0xC0, 0x12 };
-	constexpr std::uint32_t hunkSize = 0x40000000;
+	// Holds every loaded zone: the game mode's own files take 650 MiB of it, a large BO3 map 350 MiB.
+	// The engine keeps the size and its offsets as signed 32-bit values, so stay below 2 GiB.
+	constexpr std::uint32_t hunkSize = 0x60000000;
 
 	static Utils::Hook hooks[3 + std::size(loadscreenZoneCalls) + 2 + std::size(G_SpawnTurretCalls) + 2];
 
@@ -547,11 +549,11 @@ namespace Components
 		return mapName.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == std::string::npos;
 	}
 
-	static std::string FindArenaDisplayName(const std::string& contents, const std::string& mapName)
+	static std::string FindArenaValue(const std::string& contents, const std::string& mapName, const std::string_view wanted)
 	{
 		const char* cursor = contents.data();
 		std::string entryMap;
-		std::string entryName;
+		std::string entryValue;
 
 		// String_Parse is a menu-script reader: it stops at line breaks.
 		// Arena catalogs span lines and need the general-purpose parser.
@@ -566,13 +568,13 @@ namespace Components
 			if (token == "{")
 			{
 				entryMap.clear();
-				entryName.clear();
+				entryValue.clear();
 				continue;
 			}
 
 			if (token == "}")
 			{
-				if (!_stricmp(entryMap.data(), mapName.data())) return entryName;
+				if (!_stricmp(entryMap.data(), mapName.data())) return entryValue;
 				continue;
 			}
 
@@ -581,7 +583,7 @@ namespace Components
 			parsed = Game::Com_Parse(&cursor);
 			if (!parsed || cursor == before) break;
 			if (key == "map") entryMap = parsed;
-			else if (key == "longname") entryName = parsed;
+			else if (key == wanted) entryValue = parsed;
 		}
 
 		return {};
@@ -597,10 +599,10 @@ namespace Components
 		const std::string normalizedMap = Utils::MapPreview::Normalize(rawMapName);
 		// Loaded arenas can belong to the previous usermap or the menu backdrop.
 		// Resolve the selected map against the full catalog before consulting them.
-		std::string displayName = FindArenaDisplayName(FileSystem::File("mp/basemaps.arena").GetBuffer(), normalizedMap);
+		std::string displayName = FindArenaValue(FileSystem::File("mp/basemaps.arena").GetBuffer(), normalizedMap, "longname");
 		if (displayName.empty())
 		{
-			displayName = FindArenaDisplayName(Utils::IO::ReadFile(GetArenaPath(normalizedMap)), normalizedMap);
+			displayName = FindArenaValue(Utils::IO::ReadFile(GetArenaPath(normalizedMap)), normalizedMap, "longname");
 		}
 		if (displayName.empty()) displayName = Localization::LocalizeMapName(normalizedMap.data());
 		if (displayName.empty()) displayName = rawMapName;
@@ -1023,6 +1025,14 @@ namespace Components
 		}
 
 		dependencies.requiredTeams = std::make_pair(teamAllies, teamAxis);
+
+		// The front end's catalog lists a usermap without the zones it was built with. Only the
+		// arena in the map's own folder names them, and they change with every build of the map.
+		if (dependencies.requiredMaps.empty() && IsPlainMapId(map))
+		{
+			const auto zones = FindArenaValue(Utils::IO::ReadFile(GetArenaPath(map)), map, "dependency");
+			if (!zones.empty()) dependencies.requiredMaps = Utils::String::Split(zones, ' ');
+		}
 
 		return dependencies;
 	}

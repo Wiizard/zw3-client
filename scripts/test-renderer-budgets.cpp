@@ -419,6 +419,76 @@ int main(int argc, char** argv)
 	for (auto& thread : threads) thread.join();
 	assert(warnings[15] == 0);
 
+	// Each producer of delayed surfaces asks for room through its own registers.
+	{
+		constexpr std::uintptr_t producers[] = {0x5f438, 0x5f72b, 0x5fa6d, 0x5fadf};
+		At<std::uint8_t>(producers[3]) ^= 1;
+		assert(!RendererBudgets::RaiseDelayedStreams() && At<std::uint8_t>(producers[0]) == 0xb9);
+		At<std::uint8_t>(producers[3]) ^= 1;
+		assert(RendererBudgets::RaiseDelayedStreams() && !RendererBudgets::RaiseDelayedStreams());
+		const std::vector<std::uint8_t> entries[] =
+		{
+			{0x48,0x8d,0x71,0xb8},             // lea rsi, [rcx-48h]
+			{0x4c,0x8d,0x69,0xb8, 0x31,0xc9},  // lea r13, [rcx-48h]; xor ecx, ecx
+			{0x48,0x8d,0x69,0xb8},             // lea rbp, [rcx-48h]
+			{0x48,0x8d,0x41,0xd0},             // lea rax, [rcx-30h]
+		};
+		for (std::size_t kind = 0; kind < 4; ++kind)
+		{
+			const auto site = Utils::Hook::image + producers[kind];
+			assert(At<std::uint8_t>(producers[kind]) == 0xe8 && At<std::uint8_t>(producers[kind] + 5) == 0x73);
+			const auto stub = site + 5 + At<std::int32_t>(producers[kind] + 1);
+			// push rsi, rbp, r13; list register; call stub; setnc; compare the volatile registers
+			std::vector<std::uint8_t> caller = {0x56, 0x55, 0x41,0x55, 0x48,0x83,0xec,0x20, 0x49,0x89,0xd1, 0x66,0x48,0x0f,0x6e,0xea};
+			caller.insert(caller.end(), entries[kind].begin(), entries[kind].end());
+			const std::uint8_t call[] = {0x49,0xbb}; // mov r11, stub
+			caller.insert(caller.end(), std::begin(call), std::end(call));
+			const auto* raw = reinterpret_cast<const std::uint8_t*>(&stub);
+			caller.insert(caller.end(), raw, raw + 8);
+			const std::uint8_t rest[] =
+			{
+				0x41,0xff,0xd3,             // call r11
+				0x0f,0x93,0xc0,             // setnc al
+				0x0f,0xb6,0xc0,             // movzx eax, al
+				0x49,0x39,0xd1,             // cmp r9, rdx
+				0x75,0x0a,                  // jne changed
+				0x66,0x49,0x0f,0x7e,0xe8,   // movq r8, xmm5
+				0x49,0x39,0xd0,             // cmp r8, rdx
+				0x74,0x05,                  // je same
+				0xb8,0x02,0x00,0x00,0x00,   // changed: mov eax, 2
+				0x48,0x83,0xc4,0x20, 0x41,0x5d, 0x5d, 0x5e, 0xc3,
+			};
+			caller.insert(caller.end(), std::begin(rest), std::end(rest));
+			auto* thunk = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+			assert(thunk);
+			std::memcpy(thunk, caller.data(), caller.size());
+			const auto grow = reinterpret_cast<unsigned(*)(RendererBudgets::DelayedStream*, std::uint64_t)>(thunk);
+
+			std::vector<std::uint64_t> stack(128);
+			RendererBudgets::DelayedStream stream{~0u, 0, stack.data(), 0, 128};
+			unsigned grown = 0;
+			for (std::uint32_t i = 0; i < RendererBudgets::delayedStreamLimit; ++i)
+			{
+				if (stream.count == stream.capacity)
+				{
+					assert(grow(&stream, 0x1122334455667788ull + i) == 1);
+					++grown;
+				}
+				stream.entries[stream.count++] = i * 3ull;
+			}
+			// four steps, or fewer where an earlier list of this place has left its storage
+			assert(grown && grown <= 4 && (kind || grown == 4) && stream.capacity == RendererBudgets::delayedStreamLimit && stream.entries != stack.data());
+			for (std::uint32_t i = 0; i < stream.count; ++i) assert(stream.entries[i] == i * 3ull);
+			assert(grow(&stream, 7) == 0); // at the limit the engine leaves the surface out, as before
+
+			// the next pass starts again with the list on the stack
+			stream = {~0u, 0, stack.data(), 128, 128};
+			assert(grow(&stream, 9) == 1 && stream.count == 128 && stream.entries[127] == 127 * 3ull);
+			VirtualFree(thunk, 0, MEM_RELEASE);
+		}
+		assert(RendererBudgets::delayedStreamPeak == RendererBudgets::delayedStreamLimit);
+	}
+
 	// The command arena and its six backend decoders are one indivisible format.
 	for (const auto site : {0x5f369, 0x5f4c0, 0x5f663, 0x5f7c1, 0x5f9ad, 0x5fb78,
 		0x7672e, 0x76803, 0x76b2f, 0x7b159, 0x7b33f, 0x7b4b2})
@@ -696,7 +766,7 @@ int main(int argc, char** argv)
 		}
 	}
 	const auto result = std::string("{\"passed\":true,\"nativeLightingConfigs\":3,\"largestLightingCapacity\":") + std::to_string(largestCapacity)
-		+ ",\"nativeEvictionTests\":3,\"lightingPatchCapacity\":24576,\"nativeLightingPatchWrites\":49152,\"nativeAtlasUploads\":2,\"stockPatchOverflowReproduced\":true,\"nativePatchOverflowGuards\":2,\"nativeFrameReset\":true,\"workerQueueCommands\":8192,\"queueOverflowFallbacks\":2,\"nativeMaterialPackingCompared\":160,\"expandedMaterialWrites\":13000,\"concurrentStreams\":4,\"nativeCommandRecords\":8192,\"nativeCommandRecordParity\":true,\"nativeCommandDecoderCases\":393216,\"modelReplaySubmitted\":"
+		+ ",\"nativeEvictionTests\":3,\"lightingPatchCapacity\":24576,\"nativeLightingPatchWrites\":49152,\"nativeAtlasUploads\":2,\"stockPatchOverflowReproduced\":true,\"nativePatchOverflowGuards\":2,\"nativeFrameReset\":true,\"workerQueueCommands\":8192,\"queueOverflowFallbacks\":2,\"nativeMaterialPackingCompared\":160,\"expandedMaterialWrites\":13000,\"concurrentStreams\":4,\"delayedStreamProducers\":4,\"nativeCommandRecords\":8192,\"nativeCommandRecordParity\":true,\"nativeCommandDecoderCases\":393216,\"modelReplaySubmitted\":"
 		+ std::to_string(replaySubmitted) + ",\"modelReplayExpected\":" + std::to_string(replayExpected) + ",\"stockModelReplaySubmitted\":" + std::to_string(stockReplaySubmitted)
 		+ ",\"nativePretessCommandParity\":true,\"nativeCommandPassArenas\":218,\"nativeFrustumReplayViews\":" + std::to_string(replayViews) + ",\"nativeFrustumReplayPeakRecords\":" + std::to_string(replayPeakRecords) + ",\"nativeFrustumReplayPeakModels\":" + std::to_string(replayPeakModels) + ",\"gameStarted\":false}";
 	std::cout << result << '\n';

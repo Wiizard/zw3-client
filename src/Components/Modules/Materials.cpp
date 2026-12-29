@@ -674,6 +674,34 @@ namespace Components
 		return entry->second;
 	}
 
+	// A map added after zw3.ff was built has its preview only as a picture in images/.
+	static Game::Material* GetPreviewMaterial(const std::string& name)
+	{
+		static std::unordered_set<std::string> withoutPicture;
+
+		if (!name.starts_with("preview_") || !Game::Sys_IsMainThread() || !FastFiles::Ready() || withoutPicture.contains(name))
+		{
+			return nullptr;
+		}
+
+		if (Game::DB_FindXAssetEntry(Game::ASSET_TYPE_MATERIAL, name.data()) && !Game::DB_IsXAssetDefault(Game::ASSET_TYPE_MATERIAL, name.data()))
+		{
+			return nullptr;
+		}
+
+		auto* const image = Materials::LoadPreviewImage(name);
+		auto* const material = image ? Materials::Create(name, image) : nullptr;
+
+		if (!material)
+		{
+			withoutPicture.insert(name);
+			return nullptr;
+		}
+
+		Logger::Print("materials: {} comes from its picture\n", name);
+		return material;
+	}
+
 	void Materials::Delete(Game::Material* material, bool deleteImage)
 	{
 		if (!material)
@@ -1192,7 +1220,8 @@ namespace Components
 
 		AssetHandler::OnFind(Game::ASSET_TYPE_MATERIAL, [](unsigned int, const std::string& name) -> void*
 		{
-			return GetRuntimeMaterial(name);
+			auto* const material = GetRuntimeMaterial(name);
+			return material ? material : GetPreviewMaterial(name);
 		});
 
 		AssetHandler::OnLoad(Game::ASSET_TYPE_MATERIAL, [](unsigned int, void* asset, const std::string&, bool*)

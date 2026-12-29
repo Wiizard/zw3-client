@@ -2976,16 +2976,75 @@ namespace Components
 		return true;
 	}
 
-	static Game::menuDef_t* ParseMenu(Cursor& cursor)
+	// The profile card (ui_mp/common/zw3_social_card.inc) is added to these menus
+	// as they load. Kept here, a menu update can't drop it from some of them.
+	// The card's place is in that file and is the same on all of them.
+	static constexpr const char* socialCardMenus[] =
 	{
-		SkipSpace(cursor);
+		"pregame_loaderror",
+		"zwnet_matchmaking",
+		"menu_xboxlive_privatelobby",
+		"class",
+		"team_marinesopfor",
+		"settings_map",
+		"popup_gamesetup",
+		"popup_zwnet_playlists",
+		"popup_zwnet_quickplay_filter",
+		"popup_zwnet_map_gallery",
+		"menu_online_barracks",
+		"zw3changelog",
+		"changelog",
+		"pc_options_video",
+		"pc_options_audio",
+		"pc_options_controls",
+		"pc_options_multi",
+		"pc_options_game",
+		"pc_options_gamepad",
+	};
 
-		if (cursor.at >= cursor.end || *cursor.at != '{')
+	static std::string socialCardText;
+
+	static const std::string* FindSocialCard(const char* menuName)
+	{
+		const bool hasCard = menuName && std::ranges::any_of(socialCardMenus, [menuName](const char* name) { return _stricmp(menuName, name) == 0; });
+		return hasCard ? &socialCardText : nullptr;
+	}
+
+	static void LoadSocialCard(const Utils::MenuPreprocessor::FileReader& reader)
+	{
+		Utils::MenuPreprocessor preprocessor(reader);
+		std::string text;
+
+		if (!preprocessor.Process("ui_mp/common/zw3_social_card.inc", &text))
+		{
+			for (const auto& error : preprocessor.GetErrors())
+			{
+				Logger::Error("menus: {}\n", error);
+			}
+		}
+
+		socialCardText = std::move(text);
+	}
+
+	bool Menus::HasSocialCard()
+	{
+		return !socialCardText.empty();
+	}
+
+	static Game::menuDef_t* ParseMenu(Cursor& source)
+	{
+		SkipSpace(source);
+
+		if (source.at >= source.end || *source.at != '{')
 		{
 			return nullptr;
 		}
 
-		++cursor.at;
+		++source.at;
+
+		// Reads the menu, then the profile card's items for the menus that have it.
+		Cursor cursor = source;
+		bool isMenuRead = false;
 
 		auto* const menu = Menus::GetAllocator()->Allocate<Game::menuDef_t>();
 		menu->window.name = "";
@@ -3009,7 +3068,24 @@ namespace Components
 			if (*cursor.at == '}')
 			{
 				++cursor.at;
-				break;
+
+				if (isMenuRead)
+				{
+					break;
+				}
+
+				source = cursor;
+				isMenuRead = true;
+
+				const auto* const card = FindSocialCard(menu->window.name);
+
+				if (!card || card->empty())
+				{
+					break;
+				}
+
+				cursor = { card->data(), card->data() + card->size() };
+				continue;
 			}
 
 			if (!NextToken(cursor, token, sizeof(token)))
@@ -3228,6 +3304,11 @@ namespace Components
 			{
 				ParseMenuExpression(cursor, menu);
 			}
+		}
+
+		if (!isMenuRead)
+		{
+			source = cursor;
 		}
 
 		if (menu->window.name && _stricmp(menu->window.name, "pc_options_game") == 0)
@@ -3592,6 +3673,7 @@ namespace Components
 	{
 		Reset();
 		const MenuReadBatch readBatch;
+		LoadSocialCard(TryReadFile);
 
 		const std::vector<std::string> files = FileSystem::GetFileList("ui_mp", "menu");
 

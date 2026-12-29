@@ -1827,6 +1827,161 @@ namespace Components
 		return challenges;
 	}
 
+	// Lifetime records the game script keeps beside the rank file, as
+	// "rounds:116;bosses:7;weapon:t5_1911_mp:415;...".
+	struct BarracksWeapon
+	{
+		std::string name;
+		int kills = 0;
+	};
+
+	struct BarracksRecords
+	{
+		int rounds = 0;
+		int bosses = 0;
+		std::vector<BarracksWeapon> weapons;
+	};
+
+	// The front end has no weapon files loaded to ask for a name, so the script
+	// name is turned into one: "t5_mp5k_mp" is an MP5K, "tmp_reflex_mp" a TMP.
+	// Attachment and upgraded versions count as the same weapon.
+	static std::string BarracksWeaponName(const std::string& scriptName)
+	{
+		static const std::unordered_map<std::string, std::string> names =
+		{
+			{ "1911", "M1911" }, { "m1911", "M1911" }, { "colt45", "M1911" }, { "870mcs", "Remington 870 MCS" },
+			{ "ak74u", "AK-74u" }, { "ak47", "AK-47" }, { "ak104ss", "AK-104" }, { "beretta", "M9" }, { "beretta393", "M93 Raffica" },
+			{ "bow", "Bow" }, { "cheytac", "Intervention" }, { "commando", "Commando" }, { "deserteagle", "Desert Eagle" },
+			{ "dg2", "Wunderwaffe DG-2" }, { "dsr50", "DSR 50" }, { "famas", "FAMAS" }, { "fg42", "FG42" },
+			{ "frag grenade", "Frag Grenade" }, { "galil", "Galil" }, { "ithaca", "Stakeout" }, { "javelin", "Javelin" },
+			{ "jetgun", "Jet Gun" }, { "kar98k", "Kar98k" }, { "kriss", "Vector" }, { "m4", "M4A1" }, { "masada", "ACR" },
+			{ "mg08", "MG08/15" }, { "mg4", "MG4" }, { "model1887", "Model 1887" }, { "pdw57", "PDW-57" },
+			{ "peacekeeper", "Peacekeeper" }, { "python", "Python" }, { "raygun", "Ray Gun" }, { "raymachine", "Ray Machine" },
+			{ "rgmk2", "Ray Gun Mark II" }, { "rottweil72", "Olympia" }, { "sa80", "L86 LSW" }, { "scar", "SCAR-H" },
+			{ "sentry minigun", "Sentry Gun" }, { "spas12", "SPAS-12" }, { "spectre", "Spectre" }, { "srm1216", "M1216" },
+			{ "striker", "Striker" }, { "svu", "SVU-AS" }, { "tavor", "TAR-21" }, { "thompson", "Thompson" },
+			{ "thundergun", "Thundergun" }, { "usp", "USP .45" }, { "uzi", "Mini-Uzi" }, { "wa2000", "WA2000" },
+		};
+		static const std::unordered_set<std::string> ignored =
+		{
+			// Where it came from.
+			"t4", "t5", "t6", "t7", "t8", "iw3", "iw4", "iw5", "iw6", "codo", "h1", "s1", "mp", "zm", "sp",
+			// What was on it.
+			"acog", "akimbo", "bipod", "dualclip", "eotech", "fmj", "foregrip", "gl", "grip", "heartbeat", "hybrid", "reflex",
+			"rof", "scope", "shotgun", "silencer", "tactical", "thermal", "upgraded", "xmags",
+		};
+
+		std::string key;
+		std::stringstream parts(Utils::String::ToLower(scriptName));
+		std::string part;
+
+		while (std::getline(parts, part, '_'))
+		{
+			if (!part.empty() && !ignored.contains(part))
+			{
+				key += (key.empty() ? "" : " ") + part;
+			}
+		}
+
+		if (key.empty())
+		{
+			key = scriptName;
+		}
+
+		if (const auto name = names.find(key); name != names.end())
+		{
+			return name->second;
+		}
+
+		// Most weapon names are initials and numbers: UMP45, PP2000, RPD, HAMR.
+		std::ranges::transform(key, key.begin(), [](const unsigned char character) { return static_cast<char>(std::toupper(character)); });
+		return key;
+	}
+
+	static BarracksRecords ParseBarracksRecords(const std::string& data)
+	{
+		BarracksRecords records;
+		std::unordered_map<std::string, int> kills;
+		std::stringstream entries(data);
+		std::string entry;
+
+		while (std::getline(entries, entry, ';'))
+		{
+			const auto separator = entry.rfind(':');
+
+			if (separator == std::string::npos)
+			{
+				continue;
+			}
+
+			const char* const start = entry.data() + separator + 1;
+			char* end = nullptr;
+			const auto parsed = std::strtoll(start, &end, 10);
+
+			if (end == start || parsed < 0)
+			{
+				continue;
+			}
+
+			const auto value = static_cast<int>(std::min<long long>(parsed, std::numeric_limits<int>::max() / 2));
+			const auto key = entry.substr(0, separator);
+
+			if (key == "rounds")
+			{
+				records.rounds = value;
+			}
+			else if (key == "bosses")
+			{
+				records.bosses = value;
+			}
+			else if (key.starts_with("weapon:") && value > 0)
+			{
+				auto& total = kills[BarracksWeaponName(key.substr(7))];
+				total = std::min(total + value, std::numeric_limits<int>::max() / 2);
+			}
+		}
+
+		for (const auto& [name, count] : kills)
+		{
+			records.weapons.push_back({ name, count });
+		}
+
+		std::ranges::sort(records.weapons, [](const BarracksWeapon& left, const BarracksWeapon& right)
+		{
+			return left.kills != right.kills ? left.kills > right.kills : left.name < right.name;
+		});
+
+		return records;
+	}
+
+	static constexpr const char* barracksWeaponDvars[] =
+	{
+		"zw3_barracks_most_used_weapon",
+		"zw3_barracks_second_most_used_weapon",
+		"zw3_barracks_third_most_used_weapon",
+	};
+
+	static void PublishBarracksRecords()
+	{
+		std::string data;
+		Utils::IO::ReadFile(ScriptDataPath("barracks_records_").string(), &data);
+		const auto records = ParseBarracksRecords(data);
+
+		Dvar::Var("zw3_barracks_rounds_survived").Set(records.rounds);
+		Dvar::Var("zw3_barracks_bosses_killed").Set(records.bosses);
+
+		for (std::size_t slot = 0; slot < std::size(barracksWeaponDvars); ++slot)
+		{
+			const std::string prefix = barracksWeaponDvars[slot];
+			const auto weapon = slot < records.weapons.size() ? records.weapons[slot] : BarracksWeapon{};
+			const auto percent = weapon.kills > 0 ? static_cast<int>(static_cast<std::int64_t>(weapon.kills) * 100 / records.weapons.front().kills) : 0;
+
+			Dvar::Var(prefix).Set(weapon.name);
+			Dvar::Var(prefix + "_kills").Set(weapon.kills);
+			Dvar::Var(prefix + "_percent").Set(percent);
+		}
+	}
+
 	static void RefreshChallengeCategory(const int startIndex)
 	{
 		const auto definitions = ReadChallengeDefinitions();
@@ -1902,8 +2057,25 @@ namespace Components
 
 	static void RefreshBarracksProfile()
 	{
-		const auto rank = ReadLocalBarracksRank();
+		auto rank = ReadLocalBarracksRank();
+
+		// The rank file is only written on the machine that hosted the match. The
+		// lobby knows the level otherwise, just not the XP towards the next one.
+		const bool isXpKnown = rank.has_value();
+
+		if (!rank)
+		{
+			int level = 0;
+			int prestige = 0;
+
+			if (ZWNet::TryGetSharedLobbyRank(PublicGuid(), level, prestige))
+			{
+				rank = LocalBarracksRank{ level, prestige, 0, 50 };
+			}
+		}
+
 		Dvar::Var("zw3_barracks_rank_known").Set(rank.has_value());
+		Dvar::Var("zw3_barracks_xp_known").Set(isXpKnown);
 
 		if (!rank)
 		{
@@ -1932,6 +2104,19 @@ namespace Components
 		Dvar::Var("zw3_barracks_zombie_kills").Set(challenges.zombieKills);
 		Dvar::Var("zw3_barracks_zombie_deaths").Set(challenges.zombieDeaths);
 		Dvar::Var("zw3_barracks_zombie_revives").Set(challenges.zombieRevives);
+
+		const auto done = std::ranges::count_if(definitions, [&challenges](const ChallengeDefinition& definition)
+		{
+			const auto entry = challenges.entries.find(definition.id);
+			const auto tiers = std::ranges::count_if(definition.targets, [](const int target) { return target > 0; });
+			return entry != challenges.entries.end() && tiers > 0 && entry->second.tier >= tiers;
+		});
+
+		Dvar::Var("zw3_barracks_challenges_done").Set(static_cast<int>(done));
+		Dvar::Var("zw3_barracks_challenges_total").Set(static_cast<int>(definitions.size()));
+		Dvar::Var("zw3_barracks_challenges_percent").Set(definitions.empty() ? 0 : static_cast<int>(done * 100 / static_cast<std::ptrdiff_t>(definitions.size())));
+
+		PublishBarracksRecords();
 	}
 
 	static bool IsPublicGuid(const std::string& guid)
@@ -7092,6 +7277,21 @@ namespace Components
 		Dvar::Register("zw3_barracks_zombie_kills", 0, 0, std::numeric_limits<int>::max(), Game::DVAR_NONE, "Lifetime ZW3 zombie kills");
 		Dvar::Register("zw3_barracks_zombie_deaths", 0, 0, std::numeric_limits<int>::max(), Game::DVAR_NONE, "Lifetime ZW3 zombie deaths");
 		Dvar::Register("zw3_barracks_zombie_revives", 0, 0, std::numeric_limits<int>::max(), Game::DVAR_NONE, "Lifetime ZW3 teammate revives");
+		Dvar::Register("zw3_barracks_xp_known", false, Game::DVAR_NONE, "Local ZW3 Barracks XP towards the next level is available");
+		Dvar::Register("zw3_barracks_rounds_survived", 0, 0, std::numeric_limits<int>::max(), Game::DVAR_NONE, "Lifetime ZW3 rounds survived");
+		Dvar::Register("zw3_barracks_bosses_killed", 0, 0, std::numeric_limits<int>::max(), Game::DVAR_NONE, "Lifetime ZW3 bosses killed");
+		Dvar::Register("zw3_barracks_challenges_done", 0, 0, 512, Game::DVAR_NONE, "Completed ZW3 challenges");
+		Dvar::Register("zw3_barracks_challenges_total", 0, 0, 512, Game::DVAR_NONE, "Available ZW3 challenges");
+		Dvar::Register("zw3_barracks_challenges_percent", 0, 0, 100, Game::DVAR_NONE, "Completed ZW3 challenges, percent");
+		Dvar::Register("zw3_barracks_most_used_weapon", "", Game::DVAR_NONE, "Weapon with the most ZW3 kills");
+		Dvar::Register("zw3_barracks_second_most_used_weapon", "", Game::DVAR_NONE, "Weapon with the second most ZW3 kills");
+		Dvar::Register("zw3_barracks_third_most_used_weapon", "", Game::DVAR_NONE, "Weapon with the third most ZW3 kills");
+		Dvar::Register("zw3_barracks_most_used_weapon_kills", 0, 0, std::numeric_limits<int>::max(), Game::DVAR_NONE, "Kills with the most used weapon");
+		Dvar::Register("zw3_barracks_second_most_used_weapon_kills", 0, 0, std::numeric_limits<int>::max(), Game::DVAR_NONE, "Kills with the second most used weapon");
+		Dvar::Register("zw3_barracks_third_most_used_weapon_kills", 0, 0, std::numeric_limits<int>::max(), Game::DVAR_NONE, "Kills with the third most used weapon");
+		Dvar::Register("zw3_barracks_most_used_weapon_percent", 0, 0, 100, Game::DVAR_NONE, "Most used weapon's bar");
+		Dvar::Register("zw3_barracks_second_most_used_weapon_percent", 0, 0, 100, Game::DVAR_NONE, "Second most used weapon's bar");
+		Dvar::Register("zw3_barracks_third_most_used_weapon_percent", 0, 0, 100, Game::DVAR_NONE, "Third most used weapon's bar");
 
 		for (std::size_t slot = 0; slot < challengeSlotProgressDvars.size(); ++slot)
 		{

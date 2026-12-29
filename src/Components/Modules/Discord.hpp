@@ -16,6 +16,10 @@ namespace Components
 		// Updated every second whether or not Discord is running.
 		static std::pair<std::string, std::string> GetActivity();
 
+		// The avatar of the Discord account running next to the game, or empty
+		// until Discord has connected.
+		static std::string GetAvatarUrl();
+
 	private:
 		static void InitializeDiscord();
 

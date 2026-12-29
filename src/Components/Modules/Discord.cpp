@@ -40,6 +40,7 @@ namespace Components
 	static std::mutex activityMutex;
 	static std::string activityDetails;
 	static std::string activityState;
+	static std::string avatarUrl;
 	static std::string lastPartyId;
 	static std::string lastJoinSecret;
 	static int lastPartySize = 0;
@@ -196,8 +197,43 @@ namespace Components
 		return GetMapDisplayName(rawMapName);
 	}
 
-	static void Ready([[maybe_unused]] const DiscordUser* request)
+	static std::string BuildAvatarUrl(const DiscordUser* user)
 	{
+		if (!user || !user->userId || !*user->userId)
+		{
+			return {};
+		}
+
+		const std::string id = user->userId;
+
+		if (id.size() > 20 || !std::ranges::all_of(id, [](const unsigned char c) { return std::isdigit(c) != 0; }))
+		{
+			return {};
+		}
+
+		const std::string hash = user->avatar ? user->avatar : "";
+
+		if (hash.empty())
+		{
+			const auto index = (std::strtoull(id.data(), nullptr, 10) >> 22) % 6;
+			return std::format("https://cdn.discordapp.com/embed/avatars/{}.png", index);
+		}
+
+		if (hash.size() > 64 || !std::ranges::all_of(hash, [](const unsigned char c) { return std::isalnum(c) != 0 || c == '_'; }))
+		{
+			return {};
+		}
+
+		return std::format("https://cdn.discordapp.com/avatars/{}/{}.png?size=128", id, hash);
+	}
+
+	static void Ready(const DiscordUser* request)
+	{
+		{
+			std::lock_guard activityLock(activityMutex);
+			avatarUrl = BuildAvatarUrl(request);
+		}
+
 		std::lock_guard _(discordUpdateMutex);
 
 		ZeroMemory(&discordPresence, sizeof(discordPresence));
@@ -504,6 +540,12 @@ namespace Components
 	{
 		std::lock_guard activityLock(activityMutex);
 		return { activityDetails, activityState };
+	}
+
+	std::string Discord::GetAvatarUrl()
+	{
+		std::lock_guard activityLock(activityMutex);
+		return avatarUrl;
 	}
 
 	void Discord::UpdateDiscord()

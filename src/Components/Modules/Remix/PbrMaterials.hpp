@@ -42,6 +42,7 @@ namespace Components::Remix
 	inline constexpr int surfaceKindFoliage = 2;
 
 	void RegisterPbrSurfaceKind(std::uint64_t hash, int kind);
+	void ForgetPbrFoliage(std::uint64_t hash);
 
 	void RegisterPbrFloor(std::uint64_t hash);
 

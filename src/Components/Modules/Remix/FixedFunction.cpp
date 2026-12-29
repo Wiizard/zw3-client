@@ -36,6 +36,7 @@
 #include "Read.hpp"
 #include "Scene.hpp"
 #include "Sky.hpp"
+#include "SkyMaterialPolicy.hpp"
 #include "TextureTags.hpp"
 #include "WaterMaterialPolicy.hpp"
 
@@ -630,9 +631,146 @@ namespace Components::Remix
 		return name.size() >= suffix.size() && name.substr(name.size() - suffix.size()) == suffix;
 	}
 
+	// Black Ops 2 maps: the lit world technique sets of the converter (smc_t6/<map>/lighting/...) read packed light from the
+	// red, green and blue of a vertex. Only its alpha blends the layer, the rest is no tint of the wall.
+	static bool HasPackedLightColours(std::uintptr_t material)
+	{
+		if (!material || !GetLookSettings().isConvertedMap)
+		{
+			return false;
+		}
+
+		const auto techniqueSet = ReadAt<std::uintptr_t>(material + Iw4::materialTechniqueSet);
+		const char* name = techniqueSet ? ReadAt<const char*>(techniqueSet) : nullptr;
+		return name && IsPackedLightTechniqueSet(name);
+	}
+
+	// The vertex-lit models of Black Ops 2 maps keep their baked light in the vertex colours, one copy per placed prop. Path
+	// tracing would light them twice, and Remix takes meshes that only differ in colour for one: a dark copy darkens the rest.
+	static bool HasEncodedModelColours(std::uintptr_t material)
+	{
+		if (!material || !GetLookSettings().isConvertedMap)
+		{
+			return false;
+		}
+
+		const char* name = ReadAt<const char*>(material);
+		const auto techniqueSet = ReadAt<std::uintptr_t>(material + Iw4::materialTechniqueSet);
+		const char* techniqueName = techniqueSet ? ReadAt<const char*>(techniqueSet) : nullptr;
+		return (name && IsVertexLitModelMaterial(name)) || (techniqueName && IsWindModelTechniqueSet(techniqueName));
+	}
+
+	static void AddSkyMaterial(std::uintptr_t material)
+	{
+		for (int known = 0; known < skyMaterialCount; ++known)
+		{
+			if (skyMaterials[known] == material)
+			{
+				return;
+			}
+		}
+
+		if (skyMaterialCount < maxSkyMaterials)
+		{
+			skyMaterials[skyMaterialCount] = material;
+			++skyMaterialCount;
+		}
+	}
+
+	static bool IsConvertedSky(std::uintptr_t material)
+	{
+		if (!material)
+		{
+			return false;
+		}
+
+		const char* name = ReadAt<const char*>(material);
+		const auto techniqueSet = ReadAt<std::uintptr_t>(material + Iw4::materialTechniqueSet);
+		const char* techniqueSetName = techniqueSet ? ReadAt<const char*>(techniqueSet) : nullptr;
+
+		return name && techniqueSetName && IsConvertedSkyMaterial(name, techniqueSetName);
+	}
+
+	// Black Ops 2 and 3 maps carry their sky as a static model instead of world surfaces.
+	static void CollectModelSkies()
+	{
+		const auto world = ReadAt<std::uintptr_t>(Engine::RebaseAddress(Engine::CurrentBuild().gfxWorld));
+		const auto drawInsts = ReadAt<std::uintptr_t>(world + Iw4::worldSModelDrawInsts);
+		const auto modelCount = ReadAt<std::uint32_t>(world + Iw4::worldSModelCount);
+		std::unordered_set<std::uintptr_t> asked;
+
+		for (std::uint32_t instance = 0; drawInsts && instance < modelCount; ++instance)
+		{
+			const auto model = ReadAt<std::uintptr_t>(drawInsts + instance * Iw4::smodelDrawInstStride + Iw4::smodelDrawInstModel);
+
+			if (!model || !asked.insert(model).second)
+			{
+				continue;
+			}
+
+			const auto lod = ReadAt<std::uint8_t>(model + Iw4::xModelFirstLod);
+			const std::uintptr_t lodInfo = model + Iw4::xModelLodInfo + lod * Iw4::xModelLodInfoStride;
+			const auto surfaceCount = ReadAt<std::uint16_t>(lodInfo + Iw4::lodInfoSurfaceCount);
+			const auto surfaceIndex = ReadAt<std::uint16_t>(lodInfo + Iw4::lodInfoSurfaceIndex);
+			const auto materialHandles = ReadAt<std::uintptr_t>(model + Iw4::xModelMaterialHandles);
+
+			for (std::uint16_t i = 0; materialHandles && i < surfaceCount; ++i)
+			{
+				const auto material = ReadAt<std::uintptr_t>(materialHandles + (surfaceIndex + i) * sizeof(std::uintptr_t));
+
+				if (HasSkyTechniqueSet(material) || IsConvertedSky(material))
+				{
+					AddSkyMaterial(material);
+					Log() << "remix: " << ReadAt<const char*>(material) << " of the model " << ReadAt<const char*>(model)
+						  << " counts as sky (remix_converted_map)";
+				}
+			}
+		}
+	}
+
+	// remix_converted_map: the box around a converted map counts as sky. The map's sky list does not have to name it, so
+	// every world surface is asked.
+	static void CollectConvertedSkies()
+	{
+		const auto worldDpvs = ReadAt<std::uintptr_t>(Engine::RebaseAddress(Engine::CurrentBuild().g_worldDpvs));
+		const auto surfaces = worldDpvs ? ReadAt<std::uintptr_t>(worldDpvs + Iw4::worldDpvsSurfaces) : 0;
+
+		if (!GetLookSettings().isConvertedMap || !surfaces)
+		{
+			return;
+		}
+
+		CollectModelSkies();
+
+		const std::uintptr_t ranges[][2] = {
+			{ Iw4::worldDpvsLitOpaqueBegin, Iw4::worldDpvsLitOpaqueEnd },
+			{ Iw4::worldDpvsLitTransBegin, Iw4::worldDpvsLitTransEnd },
+			{ Iw4::worldDpvsEmissiveBegin, Iw4::worldDpvsEmissiveEnd },
+		};
+
+		std::unordered_set<std::uintptr_t> asked;
+
+		for (const auto& range : ranges)
+		{
+			const auto end = ReadAt<std::uint32_t>(worldDpvs + range[1]);
+
+			for (auto surfaceIndex = ReadAt<std::uint32_t>(worldDpvs + range[0]); surfaceIndex < end; ++surfaceIndex)
+			{
+				const auto material = ReadAt<std::uintptr_t>(surfaces + surfaceIndex * Iw4::gfxSurfaceStride + Iw4::gfxSurfaceMaterial);
+
+				if (asked.insert(material).second && IsConvertedSky(material))
+				{
+					AddSkyMaterial(material);
+					Log() << "remix: the converted map's " << ReadAt<const char*>(material) << " counts as sky (remix_converted_map)";
+				}
+			}
+		}
+	}
+
 	static void CollectSkyMaterials()
 	{
 		skyMaterialCount = 0;
+		CollectConvertedSkies();
 
 		const Iw4::GameBuild& build = Engine::CurrentBuild();
 		const auto world = ReadAt<std::uintptr_t>(Engine::RebaseAddress(build.gfxWorld));
@@ -666,25 +804,9 @@ namespace Components::Remix
 				const auto material = ReadAt<std::uintptr_t>(
 					surfaces + surfaceIndex * Iw4::gfxSurfaceStride + Iw4::gfxSurfaceMaterial);
 
-				if (!HasSkyTechniqueSet(material))
+				if (HasSkyTechniqueSet(material))
 				{
-					continue;
-				}
-
-				bool isKnown = false;
-
-				for (int known = 0; known < skyMaterialCount; ++known)
-				{
-					if (skyMaterials[known] == material)
-					{
-						isKnown = true;
-					}
-				}
-
-				if (!isKnown && skyMaterialCount < maxSkyMaterials)
-				{
-					skyMaterials[skyMaterialCount] = material;
-					++skyMaterialCount;
+					AddSkyMaterial(material);
 				}
 			}
 		}
@@ -1413,6 +1535,14 @@ namespace Components::Remix
 					  << " triangles twice in the same place (double sided), one copy kept and drawn without culling";
 			}
 
+			if (HasPackedLightColours(material))
+			{
+				for (UINT vertex = batch.firstVertex; vertex < vertexCursor; ++vertex)
+				{
+					vertices[vertex].colour |= 0x00FFFFFF;
+				}
+			}
+
 			for (UINT vertex = batch.firstVertex; vertex < vertexCursor; ++vertex)
 			{
 				const D3DCOLOR colour = vertices[vertex].colour;
@@ -1766,6 +1896,18 @@ namespace Components::Remix
 		return ReadAt<std::uintptr_t>(state + Iw4::stateMaterial);
 	}
 
+	static bool IsReflectionPassGroup(void* context)
+	{
+		if (!GetLookSettings().isConvertedMap)
+		{
+			return false;
+		}
+
+		const auto material = GroupMaterial(context);
+		const char* name = material ? ReadAt<const char*>(material) : nullptr;
+		return name && IsReflectionPassMaterial(name);
+	}
+
 	static bool IsSkyGroup(void* context)
 	{
 		return IsSkyMaterial(GroupMaterial(context));
@@ -1857,7 +1999,7 @@ namespace Components::Remix
 		SkipSurfaceGroup(iterator);
 	}
 
-	static void DrawSkyThroughEngine(void* context, void** iterator)
+	static void DrawSkyThroughEngine(void* context, void** iterator, TessBspSurfaces original)
 	{
 		++viewSkyGroups;
 		ChangeDepthRangeLikeEngine(context);
@@ -1890,7 +2032,7 @@ namespace Components::Remix
 		skyViewport.MaxZ = 1.0f;
 
 		sceneDevice->SetViewport(&skyViewport);
-		originalTess(context, iterator);
+		original(context, iterator);
 		sceneDevice->SetViewport(&viewport);
 	}
 
@@ -1957,7 +2099,8 @@ namespace Components::Remix
 		iterator[0] = const_cast<std::uint64_t*>(cursor);
 	}
 
-	static void ConvertPackedVertices(const unsigned char* packedVertices, std::uint16_t vertexCount, WorldVertex* vertices)
+	static void ConvertPackedVertices(const unsigned char* packedVertices, std::uint16_t vertexCount, WorldVertex* vertices,
+		bool hasEncodedColours = false)
 	{
 		for (std::uint16_t i = 0; i < vertexCount; ++i)
 		{
@@ -1970,17 +2113,22 @@ namespace Components::Remix
 			std::memcpy(&texCoord, packed + Iw4::packedVertexTexCoord, sizeof(texCoord));
 			UnpackNormal(packed + Iw4::packedVertexNormal, vertex.normal);
 
+			if (hasEncodedColours)
+			{
+				vertex.colour |= 0x00FFFFFF;
+			}
+
 			vertex.texCoord[0] = UnpackTexCoord(static_cast<std::uint16_t>(texCoord >> 16));
 			vertex.texCoord[1] = UnpackTexCoord(static_cast<std::uint16_t>(texCoord & 0xFFFFu));
 		}
 	}
 
 	static bool TryConvertModelSurface(const unsigned char* packedVertices, std::uint16_t vertexCount,
-		const std::uint16_t* indices, UINT indexBytes, WorldVertex* vertices, void* indexData)
+		const std::uint16_t* indices, UINT indexBytes, WorldVertex* vertices, void* indexData, bool hasEncodedColours)
 	{
 		__try
 		{
-			ConvertPackedVertices(packedVertices, vertexCount, vertices);
+			ConvertPackedVertices(packedVertices, vertexCount, vertices, hasEncodedColours);
 			std::memcpy(indexData, indices, indexBytes);
 			return true;
 		}
@@ -2453,7 +2601,8 @@ namespace Components::Remix
 		}
 	}
 
-	static const ModelBuffers* TryGetModelBuffers(IDirect3DDevice9* device, std::uintptr_t surface)
+	static const ModelBuffers* TryGetModelBuffers(IDirect3DDevice9* device, std::uintptr_t surface,
+		std::uintptr_t material = 0)
 	{
 		const auto found = modelBuffers.find(surface);
 
@@ -2516,7 +2665,7 @@ namespace Components::Remix
 		}
 
 		const bool didConvert = TryConvertModelSurface(packedVertices, vertexCount, indices, indexBytes,
-			static_cast<WorldVertex*>(vertexData), indexData);
+			static_cast<WorldVertex*>(vertexData), indexData, HasEncodedModelColours(material));
 
 		vertexBuffer->Unlock();
 		indexBuffer->Unlock();
@@ -2681,6 +2830,7 @@ namespace Components::Remix
 				}
 
 				unsigned totalVertices = 0;
+				bool isSkyModel = false;
 
 				for (std::uint16_t i = 0; i < surfaceCount; ++i)
 				{
@@ -2700,6 +2850,12 @@ namespace Components::Remix
 					const auto vertexCount = ReadAt<std::uint16_t>(surface + Iw4::xSurfaceVertCount);
 					const auto triCount = ReadAt<std::uint16_t>(surface + Iw4::xSurfaceTriCount);
 
+					if (material && IsSkyMaterial(material))
+					{
+						isSkyModel = true;
+						continue;
+					}
+
 					if (!material || vertexCount == 0 || triCount == 0
 						|| ReadAt<std::uint8_t>(material + Iw4::materialCameraRegion) >= Iw4::cameraRegionNone)
 					{
@@ -2710,7 +2866,7 @@ namespace Components::Remix
 					++recordCount;
 				}
 
-				if (totalVertices <= maxBakedModelVertices)
+				if (totalVertices <= maxBakedModelVertices && !isSkyModel)
 				{
 					baked[instance] = 1;
 				}
@@ -2739,7 +2895,7 @@ namespace Components::Remix
 				return false;
 			}
 
-			ConvertPackedVertices(packedVertices, vertexCount, vertices);
+			ConvertPackedVertices(packedVertices, vertexCount, vertices, HasEncodedModelColours(record.material));
 
 			for (std::uint16_t i = 0; i < vertexCount; ++i)
 			{
@@ -3286,6 +3442,8 @@ namespace Components::Remix
 		const auto base = reinterpret_cast<std::uintptr_t>(list[0]);
 		const auto* cursor = static_cast<const std::uint16_t*>(list[1]);
 
+		const auto material = ReadAt<std::uintptr_t>(ReadAt<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(context)
+			+ Iw4::drawListArgsState) + Iw4::stateMaterial);
 		const unsigned count = (cursor[1] >> Engine::CurrentDrawSurfLayout().smodelListCountShift) + 1;
 		const std::uint16_t* entries = cursor + 2;
 
@@ -3296,7 +3454,7 @@ namespace Components::Remix
 			const std::uintptr_t surface = surfaces + Iw4::xSurfaceStride * (entries[i] & 0xF);
 			const auto instanceCount = ReadAt<std::uint16_t>(record + Iw4::smodelRecordInstanceCount);
 
-			const ModelBuffers* buffers = TryGetModelBuffers(device, surface);
+			const ModelBuffers* buffers = TryGetModelBuffers(device, surface, material);
 
 			if (!buffers || !drawInsts)
 			{
@@ -5366,13 +5524,25 @@ namespace Components::Remix
 		waterTextures[material] = nullptr;
 
 		const std::uintptr_t waterDefinition = FindWaterTextureDef(material);
+		const auto techniqueSet = ReadAt<std::uintptr_t>(material + Iw4::materialTechniqueSet);
+		const char* techniqueName = techniqueSet ? ReadAt<const char*>(techniqueSet) : nullptr;
 
-		if (!waterDefinition)
+		if (!waterDefinition
+			&& (!GetLookSettings().isConvertedMap || !techniqueName || !IsConvertedPool(techniqueName) || FindColorMapImage(material)))
 		{
 			return nullptr;
 		}
 
 		float waterColour[4] = { 0.1f, 0.2f, 0.25f, 1.0f };
+
+		if (!waterDefinition)
+		{
+			// The puddles of converted maps stand in mud.
+			waterColour[0] = 0.22f;
+			waterColour[1] = 0.2f;
+			waterColour[2] = 0.16f;
+		}
+
 		const std::uintptr_t colourConstant = FindConstantDef(material, Iw4::waterColorNameHash);
 
 		if (colourConstant)
@@ -5393,7 +5563,7 @@ namespace Components::Remix
 		}
 
 		IDirect3DTexture9* heightTexture = nullptr;
-		const auto water = ReadAt<std::uintptr_t>(waterDefinition + Iw4::textureDefImage);
+		const auto water = waterDefinition ? ReadAt<std::uintptr_t>(waterDefinition + Iw4::textureDefImage) : 0;
 
 		if (water)
 		{
@@ -6081,7 +6251,13 @@ namespace Components::Remix
 		{
 			++stats.skyLists;
 			RecordEngineGroup(context, "sky");
-			DrawSkyThroughEngine(context, iterator);
+			DrawSkyThroughEngine(context, iterator, originalTess);
+			return;
+		}
+
+		if (IsReflectionPassGroup(context))
+		{
+			SkipSurfaceGroup(iterator);
 			return;
 		}
 
@@ -6129,7 +6305,7 @@ namespace Components::Remix
 
 		if (IsSkyGroup(context))
 		{
-			DrawSkyThroughEngine(context, iterator);
+			DrawSkyThroughEngine(context, iterator, originalTess);
 			return;
 		}
 
@@ -6178,6 +6354,12 @@ namespace Components::Remix
 			return;
 		}
 
+		if (IsSkyGroup(context))
+		{
+			DrawSkyThroughEngine(context, list, originalStaticModelRigid);
+			return;
+		}
+
 		EnsureStaticModelBatches(sceneDevice);
 
 		const MaterialBatch* staticBatch = TryGetStaticBatch(context);
@@ -6208,6 +6390,12 @@ namespace Components::Remix
 			return;
 		}
 
+		if (IsSkyGroup(context))
+		{
+			DrawSkyThroughEngine(context, list, originalStaticModelRigid);
+			return;
+		}
+
 		SkipStaticModelGroup(list);
 	}
 
@@ -6223,6 +6411,12 @@ namespace Components::Remix
 		if (!ShouldDrawFixedFunction(context))
 		{
 			originalStaticModelDeformed(context, list);
+			return;
+		}
+
+		if (IsSkyGroup(context))
+		{
+			DrawSkyThroughEngine(context, list, originalStaticModelDeformed);
 			return;
 		}
 
@@ -6253,6 +6447,12 @@ namespace Components::Remix
 		if (!ShouldDrawFixedFunction(context))
 		{
 			originalStaticModelDeformed(context, list);
+			return;
+		}
+
+		if (IsSkyGroup(context))
+		{
+			DrawSkyThroughEngine(context, list, originalStaticModelDeformed);
 			return;
 		}
 
@@ -7308,7 +7508,7 @@ namespace Components::Remix
 			}
 
 			IDirect3DTexture9* colorMap = TryGetColorMap(record.material);
-			const ModelBuffers* buffers = TryGetModelBuffers(device, record.surface);
+			const ModelBuffers* buffers = TryGetModelBuffers(device, record.surface, record.material);
 
 			if (!colorMap || !buffers)
 			{

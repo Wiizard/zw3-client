@@ -130,6 +130,7 @@ namespace Components::Remix
 		look.isSparseRendering = config.remixSparseRendering;
 		look.sparseRate = config.remixSparseRate;
 		look.isSkyReprojected = config.remixSkyReprojected;
+		look.isConvertedMap = config.remixConvertedMap;
 		look.isWeaponDepth = config.remixWeaponDepth;
 		look.weaponRoughness = config.remixWeaponRoughness;
 		look.weaponMetal = config.remixWeaponMetal;
@@ -228,6 +229,7 @@ namespace Components::Remix
 		config.remixSparseRendering = look.isSparseRendering;
 		config.remixSparseRate = look.sparseRate;
 		config.remixSkyReprojected = look.isSkyReprojected;
+		config.remixConvertedMap = look.isConvertedMap;
 		config.remixWeaponDepth = look.isWeaponDepth;
 		config.remixWeaponRoughness = look.weaponRoughness;
 		config.remixWeaponMetal = look.weaponMetal;

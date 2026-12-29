@@ -26,6 +26,48 @@ int main()
 			throw std::runtime_error("An actual sky or converted background lost its sky classification");
 		}
 
+		using Components::Remix::IsConvertedSkyMaterial;
+
+		if (!IsConvertedSkyMaterial("wc/sky_day", "smc_t6_env2_bo1sky_6e7a51ede2cf50f706656c85a8f47048")
+			|| !IsConvertedSkyMaterial("mc/factory", "wc_t7_sky_rgbm") || IsConvertedSkyMaterial("mc/wall", "wc_t7_sky_lit")
+			|| IsConvertedSkyMaterial("generated/_10n_23n", "wc_t6_lit_r0c0n0s0_sm")
+			|| IsConvertedSkyMaterial("wc/skylight_glass", "smc_t6_env2_glass_12"))
+		{
+			throw std::runtime_error("The sky box of a converted map lost its sky classification or a wall gained it");
+		}
+
+		using Components::Remix::IsPackedLightTechniqueSet;
+
+		if (!Components::Remix::IsVertexLitModelMaterial("mlv/mtl_p6_zm_tm_wood_floor")
+			|| Components::Remix::IsVertexLitModelMaterial("mc/mtl_p6_zm_tm_wood_floor"))
+		{
+			throw std::runtime_error("Models with baked light in their vertex colours were not told apart from tinted models");
+		}
+
+		if (!Components::Remix::IsWindModelTechniqueSet("mc_t6_lit_t0c0n0s0_sac_wind_1a2b_sm")
+			|| Components::Remix::IsWindModelTechniqueSet("mc_t6_lit_t0c0n0s0_sm"))
+		{
+			throw std::runtime_error("Tree canopies with wind groups in their vertex colours were not told apart from tinted models");
+		}
+
+		if (!Components::Remix::IsReflectionPassMaterial("generated/_12n_208_266__sac_t6_layer0_reflection")
+			|| Components::Remix::IsReflectionPassMaterial("generated/_12n_208_266__sac_t6_layer0"))
+		{
+			throw std::runtime_error("The reflection pass of a converted wall was not told apart from the wall itself");
+		}
+
+		if (!Components::Remix::IsMoonSpriteMaterial("smc_t5/mp_zombie_cod5_prototype/material/gfx_fxt_moon_zombie_prototype")
+			|| Components::Remix::IsMoonSpriteMaterial("smc_t5/mp_zombie_moon/material/gfx_fxt_smk_gen"))
+		{
+			throw std::runtime_error("The moon sprite was not told apart from smoke");
+		}
+
+		if (!IsPackedLightTechniqueSet("smc_t6/mp_zombie_town/lighting/b0_world_sm")
+			|| IsPackedLightTechniqueSet("wc_t6_unlit_multiply_lin") || IsPackedLightTechniqueSet("wc_t6_lit_r0c0n0s0_sm"))
+		{
+			throw std::runtime_error("Packed light in the vertex colours of converted walls was not told apart from a tint");
+		}
+
 		std::cout << "Remix sky: Factory walls retain occlusion; sky shaders and converted skydomes remain supported\n";
 		return 0;
 	}

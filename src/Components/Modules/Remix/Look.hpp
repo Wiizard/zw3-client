@@ -127,6 +127,8 @@ namespace Components::Remix
 		bool isSparseRendering = false;
 		float sparseRate = 0.5f;
 		bool isSkyReprojected = false;
+		// Read when the map's static world is built, so a change applies on the next load of the map.
+		bool isConvertedMap = false;
 
 		// First person weapon and arms only (PbrMaterials WeaponLook).
 		bool isWeaponDepth = false;

@@ -2677,6 +2677,22 @@ namespace Components::Remix
 		}
 	}
 
+	// The kinds are kept in a file between games, so a texture can still be foliage from an earlier one.
+	void ForgetPbrFoliage(std::uint64_t hash)
+	{
+		std::lock_guard<std::mutex> lock(exportMutex);
+		const auto found = surfaceKinds.find(hash);
+
+		if (found == surfaceKinds.end() || found->second != surfaceKindFoliage)
+		{
+			return;
+		}
+
+		--stats.foliageMaterials;
+		surfaceKinds.erase(found);
+		hasUnpublishedKinds = true;
+	}
+
 	void RegisterPbrFoliageMask(std::uint64_t hash, IDirect3DTexture9* colourTexture)
 	{
 		{

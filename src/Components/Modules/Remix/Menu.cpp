@@ -696,6 +696,9 @@ namespace Components::Remix::Menu
 		isChanged |= ImGui::Checkbox("Sky follows the world camera", &look.isSkyReprojected);
 		ImGui::SetItemTooltip("For maps whose sky slides with the view like a picture: Remix redraws the sky through the world camera (rtx.skyReprojectToMainCameraSpace).");
 
+		isChanged |= ImGui::Checkbox("Converted Black Ops map", &look.isConvertedMap);
+		ImGui::SetItemTooltip("Converted Black Ops maps carry their sky as a box or a model that keeps out the sun, and Black Ops 2 maps keep packed light in the wall colours, which tints the walls dark red and purple. Checked, both are read for what they are. Applies when the map loads next.");
+
 		ImGui::BeginDisabled(!IsRemixPlus());
 		isChanged |= ImGui::Checkbox("Physical sky (Remix Plus)", &look.isPhysicalSky);
 		ImGui::EndDisabled();

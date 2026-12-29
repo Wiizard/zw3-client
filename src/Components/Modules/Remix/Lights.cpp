@@ -195,6 +195,20 @@ namespace Components::Remix
 		{
 			linear[channel] = SrgbToLinear(colour[channel] * colourScale / peak) * peak;
 		}
+
+		// Black Ops keeps its light colours linear already. Decoding them once more turned yellow lamps orange, orange ones
+		// red and pale ones green, so a converted map keeps its hue and only takes the brightness of the decoded peak.
+		const float brightest = std::max({ colour[0], colour[1], colour[2] });
+
+		if (GetLookSettings().isConvertedMap && brightest > 0.0f)
+		{
+			const float decoded = std::max({ linear[0], linear[1], linear[2] });
+
+			for (int channel = 0; channel < 3; ++channel)
+			{
+				linear[channel] = std::max(colour[channel], 0.0f) / brightest * decoded;
+			}
+		}
 	}
 
 	static void DestroyMapLights()

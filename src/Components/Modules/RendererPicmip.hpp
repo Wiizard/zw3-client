@@ -43,7 +43,7 @@ namespace Components::RendererPicmip
 		const auto* const manual = Utils::Hook::Get<Game::dvar_t*>(r_picmip_manual);
 		IDirect3DDevice9* const device = *Game::dx_device;
 
-		if (!RendererUpgrades::IsOn() || !device || !manual || manual->current.enabled)
+		if (!RendererUpgrades::IsChosen() || !device || !manual || manual->current.enabled)
 		{
 			return;
 		}

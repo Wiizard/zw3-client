@@ -35,6 +35,8 @@ namespace Components::RendererShadowSize
 	{
 		if (map == 0)
 		{
+			// Before the first frame nobody has asked yet what this computer can take
+			RendererQuality::Prepare(*Game::dx_device);
 			scale = RendererUpgrades::IsOn() ? static_cast<std::uint32_t>(std::max(sm_mapScale.Get<int>(), 1)) : 1;
 
 			D3DCAPS9 caps{};

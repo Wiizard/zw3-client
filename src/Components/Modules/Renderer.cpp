@@ -418,7 +418,6 @@ namespace Components
 
 		Events::OnDvarInit(RendererUpgrades::Register);
 		Events::OnDvarInit(RendererQuality::Register);
-		OnBackendFrame(RendererQuality::Judge);
 
 		if (!RendererPicmip::Install())
 		{
@@ -447,6 +446,7 @@ namespace Components
 
 		if (!Remix::Remix::IsActive())
 		{
+			OnBackendFrame([](IDirect3DDevice9* device) { RendererQuality::Watch(device, RendererUpgrades::IsChosen()); });
 			OnBackendFrame(RendererShadowSampler::Watch);
 			OnDeviceRecoveryBegin(RendererShadowSampler::Release);
 

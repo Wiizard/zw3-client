@@ -92,6 +92,15 @@ namespace Components
 		// the renderer's map-load state): the menu backdrop loads maps that way.
 		static void PrepareUsermap(const char* mapname, bool updateSelection = true, bool showLoadscreen = true);
 
+		struct MapDependencies
+		{
+			std::vector<std::string> requiredMaps;
+			std::pair<std::string, std::string> requiredTeams;
+			bool requiresTeamZones;
+		};
+
+		static MapDependencies GetDependenciesForMap(const std::string& map);
+
 		static void HandleAsSPMap();
 
 	private:
@@ -101,13 +110,6 @@ namespace Components
 			int index;
 			std::string name;
 			std::vector<std::string> maps;
-		};
-
-		struct MapDependencies
-		{
-			std::vector<std::string> requiredMaps;
-			std::pair<std::string, std::string> requiredTeams;
-			bool requiresTeamZones;
 		};
 
 		static UserMapContainer userMap;
@@ -122,8 +124,6 @@ namespace Components
 		static void LoadNewMapCommand(char* buffer, int size, const char* format, const char* mapname, const char* gametype);
 		static void LoadAssetRestrict(unsigned int type, void* asset, const std::string& name, bool* restrict);
 		static void UnloadMapZones(Game::XZoneInfo* zoneInfo, unsigned int zoneCount, int sync);
-
-		static MapDependencies GetDependenciesForMap(const std::string& map);
 
 		static int IgnoreEntityStub(const char* entity);
 

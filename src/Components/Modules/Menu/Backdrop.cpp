@@ -1228,6 +1228,21 @@ namespace Components
         return Engine::ZoneMemory (f).value_or (estimate (n));
       }
 
+      // Return the memory a map takes with the zones it was built with.
+      //
+      optional<uint64_t>
+      loaded_map_size (const string& m, const filesystem::path& f)
+      {
+        optional<uint64_t> r (loaded_size (f));
+
+        if (r)
+          for (const string& n: Maps::GetDependenciesForMap (m).requiredMaps)
+            if (const optional<filesystem::path> z = zone_file (n))
+              *r += loaded_size (*z).value_or (0);
+
+        return r;
+      }
+
       // Measure what there is room for. Only valid while the database is
       // idle, since its thread is what allocates zone memory and entries.
       //
@@ -2012,7 +2027,7 @@ namespace Components
         {
           if (optional<filesystem::path> f = zone_file (st->map))
           {
-            if (const optional<uint64_t> n = loaded_size (*f))
+            if (const optional<uint64_t> n = loaded_map_size (string (st->map), *f))
             {
               installed.push_back (st);
               sizes.push_back (*n);

@@ -229,6 +229,7 @@ namespace Components
 		SocialPresence presence = SocialPresence::Offline;
 		bool isPresenceFromDiscord = false;
 		std::int64_t lastSeen = 0;
+		bool hasServerLastSeen = false;
 		bool isJoinable = false;
 		bool online = false;
 		bool isRankKnown = false;
@@ -287,9 +288,7 @@ namespace Components
 		SOCIAL_GATE_LINK_ACCOUNT = 3,
 	};
 
-	// When each friend was last seen online by this client, by public GUID.
-	// Covers friends the backend sends no last-seen time for, and survives
-	// restarts. Guarded by socialMutex.
+	// Only for older servers that omit last_seen_at. Guarded by socialMutex.
 	static std::unordered_map<std::string, std::int64_t> socialLastSeen;
 	static bool isSocialLastSeenLoaded = false;
 
@@ -656,7 +655,7 @@ namespace Components
 		return seconds > 0 ? seconds : 0;
 	}
 
-	static std::int64_t ReadSocialLastSeen(const nlohmann::json& row)
+	static std::int64_t ReadLegacySocialLastSeen(const nlohmann::json& row)
 	{
 		std::int64_t latest = 0;
 
@@ -691,8 +690,7 @@ namespace Components
 			}
 		}
 
-		// A row's own updated_at can mean the friendship changed; a presence's
-		// can only mean the player did something.
+		// Legacy approximation only. A row's updated_at can refer to the friendship.
 		if (row.contains("presence") && row.at("presence").is_object())
 		{
 			readFrom(row.at("presence"), { "updated_at" });
@@ -700,6 +698,16 @@ namespace Components
 
 		// A clock ahead of ours must not read as "in the future".
 		return std::min(latest, static_cast<std::int64_t>(std::time(nullptr)));
+	}
+
+	static void ReadSocialLastSeen(SocialFriend& user, const nlohmann::json& row)
+	{
+		// An explicit null withholds the time. Never reconstruct it from other fields.
+		const auto field = row.find("last_seen_at");
+		user.hasServerLastSeen = field != row.end();
+		user.lastSeen = user.hasServerLastSeen
+			? std::min(ParseSocialTimestamp(*field), static_cast<std::int64_t>(std::time(nullptr)))
+			: ReadLegacySocialLastSeen(row);
 	}
 
 	// " · " drawn through the Unicode text renderer, with a plain fallback.
@@ -878,6 +886,16 @@ namespace Components
 		}
 
 		return std::format("{} {} {}", then.tm_mday, month, then.tm_year + 1900);
+	}
+
+	static std::string SocialLastOnlineText(const SocialFriend& user)
+	{
+		if (user.hasServerLastSeen && user.lastSeen == 0)
+		{
+			return {};
+		}
+
+		return user.online ? std::string("Now") : user.lastSeen > 0 ? FormatSocialDate(user.lastSeen) : std::string("Not seen yet");
 	}
 
 	static const char* SocialPresenceName(const SocialPresence presence)
@@ -2216,7 +2234,7 @@ namespace Components
 					id = user.id;
 					avatarUrl = user.avatarUrl;
 					playing = SocialPlayingText(user);
-					lastOnline = user.online ? std::string("Now") : user.lastSeen > 0 ? FormatSocialDate(user.lastSeen) : std::string("Not seen yet");
+					lastOnline = SocialLastOnlineText(user);
 					statusLabel = user.online || user.presence == SocialPresence::Offline
 						? std::string(SocialPresenceName(user.presence))
 						: std::format("{} on Discord", SocialPresenceName(user.presence));
@@ -2631,7 +2649,7 @@ namespace Components
 	}
 
 	// Call with socialMutex held. Writes when something changed, at most every
-	// five minutes unless forced (on shutdown or when a friend goes offline).
+	// five minutes unless forced by an eviction, an offline transition or shutdown.
 	static void SaveSocialLastSeen(const bool isForced)
 	{
 		const auto now = static_cast<std::int64_t>(std::time(nullptr));
@@ -2646,9 +2664,60 @@ namespace Components
 			stored[guid] = seconds;
 		}
 
-		Utils::IO::WriteFile(socialLastSeenPath, stored.dump());
-		isSocialLastSeenDirty = false;
-		socialLastSeenSavedAt = now;
+		if (Utils::IO::WriteFile(socialLastSeenPath, stored.dump()))
+		{
+			isSocialLastSeenDirty = false;
+			socialLastSeenSavedAt = now;
+		}
+	}
+
+	static void ApplyCachedSocialLastSeen(SocialFriend& user)
+	{
+		if (user.hasServerLastSeen)
+		{
+			return;
+		}
+
+		if (const auto stored = socialLastSeen.find(user.id); stored != socialLastSeen.end())
+		{
+			user.lastSeen = std::max(user.lastSeen, stored->second);
+		}
+	}
+
+	// Call with socialMutex held before publishing the new roster.
+	static void UpdateSocialLastSeen(std::vector<SocialFriend>& updated)
+	{
+		LoadSocialLastSeen();
+		const auto now = static_cast<std::int64_t>(std::time(nullptr));
+		bool forceSave = false;
+		for (auto& user : updated)
+		{
+			if (user.hasServerLastSeen)
+			{
+				// Purge even for online friends so a later disconnect cannot revive the time.
+				if (socialLastSeen.erase(user.id) != 0)
+				{
+					isSocialLastSeenDirty = true;
+					forceSave = true;
+				}
+				continue;
+			}
+
+			if (user.online)
+			{
+				socialLastSeen[user.id] = now;
+				isSocialLastSeenDirty = true;
+				continue;
+			}
+
+			if (const auto previous = std::ranges::find_if(socialFriends, [&user](const SocialFriend& candidate) { return candidate.id == user.id; });
+				previous != socialFriends.end() && previous->online)
+			{
+				forceSave = true;
+			}
+			ApplyCachedSocialLastSeen(user);
+		}
+		SaveSocialLastSeen(forceSave);
 	}
 
 	static bool TryReplaceSocialFriends(const nlohmann::json& response)
@@ -2794,7 +2863,7 @@ namespace Components
 			user.zwnetPartyId = SafeSocialText(zwnetPartyId, 80);
 			user.presence = presence;
 			user.isPresenceFromDiscord = discordPresence.has_value();
-			user.lastSeen = ReadSocialLastSeen(row);
+			ReadSocialLastSeen(user, row);
 			user.isJoinable = isJoinable;
 			user.online = online;
 			user.isRankKnown = isRankKnown;
@@ -2815,32 +2884,7 @@ namespace Components
 		{
 			std::lock_guard _(socialMutex);
 
-			// Last seen: record everyone online now, and give offline friends the
-			// later of the backend's time and the last time this client saw them.
-			LoadSocialLastSeen();
-			const auto now = static_cast<std::int64_t>(std::time(nullptr));
-			bool hasSomeoneGoneOffline = false;
-			for (auto& user : updated)
-			{
-				const auto previous = std::ranges::find_if(socialFriends, [&user](const SocialFriend& candidate) { return candidate.id == user.id; });
-				if (user.online)
-				{
-					socialLastSeen[user.id] = now;
-					isSocialLastSeenDirty = true;
-					continue;
-				}
-
-				if (previous != socialFriends.end() && previous->online)
-				{
-					hasSomeoneGoneOffline = true;
-				}
-
-				if (const auto stored = socialLastSeen.find(user.id); stored != socialLastSeen.end())
-				{
-					user.lastSeen = std::max(user.lastSeen, stored->second);
-				}
-			}
-			SaveSocialLastSeen(hasSomeoneGoneOffline);
+			UpdateSocialLastSeen(updated);
 
 			// Only changes after the first load are news; the first load is the baseline.
 			if (hasLoadedSocialRoster)
@@ -3107,10 +3151,7 @@ namespace Components
 				std::lock_guard _(socialMutex);
 				for (auto& user : socialFriends)
 				{
-					if (const auto stored = socialLastSeen.find(user.id); stored != socialLastSeen.end())
-					{
-						user.lastSeen = std::max(user.lastSeen, stored->second);
-					}
+					ApplyCachedSocialLastSeen(user);
 
 					user.status = "UNAVAILABLE";
 					user.online = false;

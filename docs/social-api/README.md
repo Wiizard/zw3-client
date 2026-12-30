@@ -1,8 +1,8 @@
 # Social API fields for the friends menu
 
 These examples describe the additive ZWNET game API contract. They use fictional
-players. Clients should accept missing fields during a rolling upgrade and treat
-them like `null`. Existing fields and response envelopes keep their current types.
+players. During a rolling upgrade, older servers may omit the new fields.
+Existing fields and response envelopes keep their current types.
 
 | Endpoint | Field | Value |
 | --- | --- | --- |
@@ -20,8 +20,13 @@ friend object alongside `online`, `presence` and the existing optional `rank`.
 Use `online` for current availability. The last confirmed in-game sign-in or
 active heartbeat supplies `last_seen_at`. An offline event, presence expiry,
 web login or friends list request cannot advance it. Hidden or unavailable
-history returns `null`. In that case omit the last-seen label. Inferring a
-timestamp from `presence.updated_at` could disclose hidden activity.
+history returns `null`.
+
+When `last_seen_at` is present, it takes precedence over all other times.
+An explicit `null` clears the time in the list and the detail panel, including
+during a reconnect. The client removes the old local entry and stops recording
+observations for that friend. Only older responses that omit the field can use
+legacy timestamps or the local cache.
 
 ## Own profile
 

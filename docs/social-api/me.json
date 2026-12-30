@@ -1,0 +1,12 @@
+{
+  "id": "0123456789abcdef",
+  "display_name": "Example",
+  "role": "PLAYER",
+  "privacy": "FRIENDS",
+  "created_at": "2026-12-01T10:00:00.000Z",
+  "avatar_url": "https://cdn.discordapp.com/avatars/100000000000000001/0123456789abcdef0123456789abcdef.png?size=128",
+  "rank": {
+    "level": 33,
+    "prestige": 2
+  }
+}

@@ -447,6 +447,8 @@ namespace Components
 		if (!Remix::Remix::IsActive())
 		{
 			OnBackendFrame([](IDirect3DDevice9* device) { RendererQuality::Watch(device, RendererUpgrades::IsChosen()); });
+			Events::OnDvarInit(RendererRepeats::Register);
+			OnBackendFrame(RendererRepeats::Watch);
 			OnBackendFrame(RendererShadowSampler::Watch);
 			OnDeviceRecoveryBegin(RendererShadowSampler::Release);
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "RendererRepeatsHooks.hpp"
+
 // The Intel drivers run Direct3D 9 on Microsoft's D3D9On12. It notes for every texture unit that a
 // shadow map is bound there and compiles the shaders for a depth comparison, but it only looks again
 // when the next texture comes, not when the unit is emptied. A model that brings no normal map then
@@ -54,7 +56,21 @@ namespace Components::RendererShadowSampler
 			}
 		}
 
-		return setTexture(device, unit, texture);
+		const bool isReady = RendererRepeats::IsReady();
+
+		if (isReady && RendererRepeats::known.HasTexture(unit, texture))
+		{
+			return D3D_OK;
+		}
+
+		const HRESULT result = setTexture(device, unit, texture);
+
+		if (isReady && FAILED(result))
+		{
+			RendererRepeats::known.ForgetTexture(unit);
+		}
+
+		return result;
 	}
 
 	// Called for every frame, a new device may bring other methods
@@ -89,6 +105,8 @@ namespace Components::RendererShadowSampler
 	// A state block binds textures without SetTexture. Call this after applying one.
 	inline void Resync(IDirect3DDevice9* device)
 	{
+		RendererRepeats::Forget();
+
 		for (DWORD unit = 0; unit < unitCount; ++unit)
 		{
 			IDirect3DBaseTexture9* texture = nullptr;

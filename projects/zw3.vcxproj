@@ -334,6 +334,8 @@
     <ClInclude Include="..\src\Components\Modules\RendererReflections.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererSceneDepth.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererScenePass.hpp" />
+    <ClInclude Include="..\src\Components\Modules\RendererRepeats.hpp" />
+    <ClInclude Include="..\src\Components\Modules\RendererRepeatsHooks.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererShadowSampler.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererShadowSize.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererShadowSoftness.hpp" />

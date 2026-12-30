@@ -56,6 +56,12 @@ float3 Source(float2 uv)
 	return tex2Dlod(sourceMap, float4(uv, 0.0, 0.0)).rgb;
 }
 
+// Takes over the depth where a figure, a weapon or a door was marked, see RendererModelDepth.hpp
+float4 ModelDepth(float2 uv : TEXCOORD0) : COLOR
+{
+	return tex2Dlod(sourceMap, float4(uv, 0.0, 0.0));
+}
+
 // ---- Depth ----
 
 float Depth(float2 uv)

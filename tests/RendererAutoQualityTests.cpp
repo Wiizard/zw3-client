@@ -48,9 +48,32 @@ int main()
 	const double first = Play(governor, 48.0, 60.0);
 	CHECK(first > 7.0 && first < 10.0);
 	CHECK(governor.GetLevel() == Level::Light);
-	CHECK(Play(governor, 48.0, 60.0) > 0.0);
+	CHECK(Play(governor, 53.0, 60.0) > 0.0);
 	CHECK(governor.GetLevel() == Level::Off);
+	CHECK(Play(governor, 60.0, 15.0) < 0.0);
 	CHECK(Play(governor, 40.0, 300.0) < 0.0);
+
+	// The processor holds the frames up: no level helps, so the picture stays whole and is left alone for a while
+	governor = Playing(Level::Full);
+	CHECK(Play(governor, 48.0, 60.0) > 0.0);
+	CHECK(governor.GetLevel() == Level::Light);
+	const double back = Play(governor, 49.0, 60.0);
+	CHECK(back > 9.0 && back < 13.0);
+	CHECK(governor.GetLevel() == Level::Full);
+	const double second = Play(governor, 48.0, 900.0);
+	CHECK(second > 300.0 && second < 320.0);
+	CHECK(Play(governor, 48.0, 60.0) > 0.0);
+	CHECK(governor.GetLevel() == Level::Full);
+	CHECK(Play(governor, 48.0, 900.0) > 600.0);
+
+	// The same far below the wanted rate, where a menu in between does not spoil the comparison
+	governor = Playing(Level::Full);
+	CHECK(Play(governor, 30.0, 60.0) > 0.0);
+	CHECK(governor.GetLevel() == Level::Off);
+	CHECK(Play(governor, 30.0, 6.0) < 0.0);
+	governor.Rest(loadSeconds);
+	CHECK(Play(governor, 30.0, 60.0) > 10.0);
+	CHECK(governor.GetLevel() == Level::Full);
 
 	// Far too slow: off at once
 	governor = Playing(Level::Full);

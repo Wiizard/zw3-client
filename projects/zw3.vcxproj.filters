@@ -672,6 +672,12 @@
     <ClInclude Include="..\src\Components\Modules\RendererScenePass.hpp">
       <Filter>Components\Modules</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\RendererRepeats.hpp">
+      <Filter>Components\Modules</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\RendererRepeatsHooks.hpp">
+      <Filter>Components\Modules</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\Components\Modules\RendererShadowSampler.hpp">
       <Filter>Components\Modules</Filter>
     </ClInclude>

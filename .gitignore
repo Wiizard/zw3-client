@@ -170,3 +170,6 @@ staging/
 !.env.example
 !.env.template
 private.key
+
+# Discord's Social SDK, downloaded from the Discord Developer Portal
+deps/discord_social_sdk/

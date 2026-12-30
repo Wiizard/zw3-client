@@ -125,6 +125,21 @@
     <ProjectReference>
     </ProjectReference>
   </ItemDefinitionGroup>
+  <!-- Discord friends. Only built in when Discord's Social SDK for C++ is unzipped to deps\discord_social_sdk. -->
+  <ItemDefinitionGroup Condition="Exists('$(ProjectDir)..\deps\discord_social_sdk\include\discordpp.h')">
+    <ClCompile>
+      <PreprocessorDefinitions>ZW3_DISCORD_SOCIAL_SDK;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>..\deps\discord_social_sdk\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <AdditionalLibraryDirectories>..\deps\discord_social_sdk\lib\release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>discord_partner_sdk.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>discord_partner_sdk.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+    </Link>
+    <PostBuildEvent>
+      <Command>copy /y &quot;$(ProjectDir)..\deps\discord_social_sdk\bin\release\discord_partner_sdk.dll&quot; &quot;$(OutDir)&quot;</Command>
+    </PostBuildEvent>
+  </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="..\src\Components\Loader.hpp" />
     <ClInclude Include="..\src\Components\Modules\Menu\Backdrop.hpp" />
@@ -258,6 +273,7 @@
     <ClInclude Include="..\src\Components\Modules\Debug.hpp" />
     <ClInclude Include="..\src\Components\Modules\Dedicated.hpp" />
     <ClInclude Include="..\src\Components\Modules\Discord.hpp" />
+    <ClInclude Include="..\src\Components\Modules\DiscordSocial.hpp" />
     <ClInclude Include="..\src\Components\Modules\Discovery.hpp" />
     <ClInclude Include="..\src\Components\Modules\Download.hpp" />
     <ClInclude Include="..\src\Components\Modules\Dvar.hpp" />
@@ -794,6 +810,7 @@
     <ClCompile Include="..\src\Components\Modules\Debug.cpp" />
     <ClCompile Include="..\src\Components\Modules\Dedicated.cpp" />
     <ClCompile Include="..\src\Components\Modules\Discord.cpp" />
+    <ClCompile Include="..\src\Components\Modules\DiscordSocial.cpp" />
     <ClCompile Include="..\src\Components\Modules\Discovery.cpp" />
     <ClCompile Include="..\src\Components\Modules\Download.cpp" />
     <ClCompile Include="..\src\Components\Modules\Dvar.cpp" />

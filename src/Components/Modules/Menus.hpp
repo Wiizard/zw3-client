@@ -28,6 +28,10 @@ namespace Components
 
 		static void CloseLoadingScreen();
 
+		// Whether ui_mp/common/zw3_social_card.inc loaded, so menus can offer
+		// another way to the friends menu when it didn't.
+		static bool HasSocialCard();
+
 		static Utils::Memory::Allocator* GetAllocator();
 
 		static Game::ExpressionSupportingData* GetSupportingData();

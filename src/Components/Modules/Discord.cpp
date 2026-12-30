@@ -1,9 +1,13 @@
 #include "STDInclude.hpp"
 
+// Discord's Social SDK has a function by the same name. projects/discord-rpc.vcxproj
+// builds this library with the new one.
+#define Discord_RunCallbacks DiscordRpc_RunCallbacks
 #include <discord_rpc.h>
 
 #include "Discord.hpp"
 #include "Dedicated.hpp"
+#include "DiscordSocial.hpp"
 #include "Dvar.hpp"
 #include "Friends.hpp"
 #include "Logger.hpp"
@@ -18,6 +22,8 @@ namespace Components
 
 	constexpr auto applicationId = "1047291181404528660";
 	constexpr auto largeImage = "https://i.imghippo.com/files/wbSr4660zUs.png";
+
+	constexpr std::uint64_t socialApplicationId = 1047291181404528660;
 
 	static DiscordRichPresence discordPresence;
 
@@ -35,6 +41,12 @@ namespace Components
 
 	static std::string lastDetails;
 	static std::string lastState;
+	// The latest computed activity, kept apart from the publish state above so
+	// readers always see it, even while Discord is not connected.
+	static std::mutex activityMutex;
+	static std::string activityDetails;
+	static std::string activityState;
+	static std::string avatarUrl;
 	static std::string lastPartyId;
 	static std::string lastJoinSecret;
 	static int lastPartySize = 0;
@@ -53,6 +65,22 @@ namespace Components
 	static std::string joinSecretOverridePartyId;
 	static unsigned long long joinSecretOverrideGeneration = 0;
 
+	// The party a Discord friend was just invited to. Discord hands them the join
+	// secret from the activity, so it has to stay there while they decide.
+	constexpr auto friendInviteLifetime = 5min;
+	static std::string friendInvitePartyId;
+	static std::string friendInviteSecret;
+	static std::chrono::steady_clock::time_point friendInviteUntil;
+
+	// Only one connection may show the activity, or friends would see two. The
+	// newer one has it only while a friends list invite is waiting for an answer.
+	static bool isShownThroughSocial = false;
+
+	static bool ShouldShowThroughSocial()
+	{
+		return std::chrono::steady_clock::now() < friendInviteUntil && DiscordSocial::CanShowPresence();
+	}
+
 	static const char* NullIfEmpty(const std::string& text)
 	{
 		if (text.empty())
@@ -65,6 +93,35 @@ namespace Components
 
 	static void PublishDiscordPresence()
 	{
+		DiscordSocial::Presence social;
+		social.details = lastDetails;
+		social.state = lastState;
+		social.largeImage = largeImage;
+		social.partyId = lastPartyId;
+		social.joinSecret = lastJoinSecret;
+		social.partySize = lastPartySize;
+		social.partyMax = lastPartyMax;
+		social.isPublic = lastPartyPrivacy == DISCORD_PARTY_PUBLIC;
+		social.startTime = discordSessionStart;
+
+		if (ShouldShowThroughSocial() && DiscordSocial::PublishPresence(social))
+		{
+			if (!isShownThroughSocial)
+			{
+				isShownThroughSocial = true;
+				Discord_ClearPresence();
+			}
+
+			canCurrentlyJoin = couldLastJoin;
+			return;
+		}
+
+		if (isShownThroughSocial)
+		{
+			isShownThroughSocial = false;
+			DiscordSocial::ClearPresence();
+		}
+
 		DiscordRichPresence presence{};
 		presence.instance = 1;
 		presence.largeImageKey = largeImage;
@@ -191,8 +248,43 @@ namespace Components
 		return GetMapDisplayName(rawMapName);
 	}
 
-	static void Ready([[maybe_unused]] const DiscordUser* request)
+	static std::string BuildAvatarUrl(const DiscordUser* user)
 	{
+		if (!user || !user->userId || !*user->userId)
+		{
+			return {};
+		}
+
+		const std::string id = user->userId;
+
+		if (id.size() > 20 || !std::ranges::all_of(id, [](const unsigned char c) { return std::isdigit(c) != 0; }))
+		{
+			return {};
+		}
+
+		const std::string hash = user->avatar ? user->avatar : "";
+
+		if (hash.empty())
+		{
+			const auto index = (std::strtoull(id.data(), nullptr, 10) >> 22) % 6;
+			return std::format("https://cdn.discordapp.com/embed/avatars/{}.png", index);
+		}
+
+		if (hash.size() > 64 || !std::ranges::all_of(hash, [](const unsigned char c) { return std::isalnum(c) != 0 || c == '_'; }))
+		{
+			return {};
+		}
+
+		return std::format("https://cdn.discordapp.com/avatars/{}/{}.png?size=128", id, hash);
+	}
+
+	static void Ready(const DiscordUser* request)
+	{
+		{
+			std::lock_guard activityLock(activityMutex);
+			avatarUrl = BuildAvatarUrl(request);
+		}
+
 		std::lock_guard _(discordUpdateMutex);
 
 		ZeroMemory(&discordPresence, sizeof(discordPresence));
@@ -227,6 +319,19 @@ namespace Components
 		{
 			return;
 		}
+
+		// With both Discord connections open, one click can arrive twice.
+		static std::string lastSecret;
+		static auto lastJoin = std::chrono::steady_clock::time_point{};
+		const auto now = std::chrono::steady_clock::now();
+
+		if (lastSecret == joinSecret && now - lastJoin < 3s)
+		{
+			return;
+		}
+
+		lastSecret = joinSecret;
+		lastJoin = now;
 
 		Logger::Print("Discord: Processing a join invitation\n");
 
@@ -355,9 +460,15 @@ namespace Components
 			return;
 		}
 
+		const std::string userId = request->userId;
+		AnswerJoinRequest(userId, [userId](const int reply) { Discord_Respond(userId.data(), reply); });
+	}
+
+	void Discord::AnswerJoinRequest(const std::string& userId, const std::function<void(int)>& answer)
+	{
 		if (!isGameInitialized)
 		{
-			Discord_Respond(request->userId, DISCORD_REPLY_IGNORE);
+			answer(DISCORD_REPLY_IGNORE);
 			return;
 		}
 
@@ -368,7 +479,7 @@ namespace Components
 
 		if (isAdvertisingZWNetParty && (!snapshot || lastPartyId != "zwnet_" + snapshot->id))
 		{
-			Discord_Respond(request->userId, DISCORD_REPLY_IGNORE);
+			answer(DISCORD_REPLY_IGNORE);
 			return;
 		}
 
@@ -376,11 +487,11 @@ namespace Components
 		{
 			if (canCurrentlyJoin)
 			{
-				Discord_Respond(request->userId, DISCORD_REPLY_YES);
+				answer(DISCORD_REPLY_YES);
 			}
 			else
 			{
-				Discord_Respond(request->userId, DISCORD_REPLY_IGNORE);
+				answer(DISCORD_REPLY_IGNORE);
 			}
 
 			return;
@@ -388,15 +499,14 @@ namespace Components
 
 		if (!canCurrentlyJoin || snapshot->members >= 4 || isJoinAuthorizationInFlight.exchange(true))
 		{
-			Discord_Respond(request->userId, DISCORD_REPLY_IGNORE);
+			answer(DISCORD_REPLY_IGNORE);
 			return;
 		}
 
-		const std::string userId = request->userId;
 		const auto partyId = snapshot->id;
 		const auto generation = connectionGeneration.load();
 
-		Friends::AuthorizeDiscordPartyJoin(userId, partyId, [userId, partyId, generation](std::optional<std::string> joinSecret)
+		Friends::AuthorizeDiscordPartyJoin(userId, partyId, [answer, partyId, generation](std::optional<std::string> joinSecret)
 		{
 			if (connectionGeneration.load() != generation)
 			{
@@ -417,7 +527,7 @@ namespace Components
 			if (!isStillJoinable)
 			{
 				isJoinAuthorizationInFlight = false;
-				Discord_Respond(userId.data(), DISCORD_REPLY_NO);
+				answer(DISCORD_REPLY_NO);
 				return;
 			}
 
@@ -426,7 +536,7 @@ namespace Components
 			const auto overrideGeneration = ++joinSecretOverrideGeneration;
 			isPresenceUpdateForced = true;
 			UpdateDiscord();
-			Discord_Respond(userId.data(), DISCORD_REPLY_YES);
+			answer(DISCORD_REPLY_YES);
 
 			Scheduler::Once([partyId, overrideGeneration]
 			{
@@ -464,6 +574,50 @@ namespace Components
 		}
 	}
 
+	Discord::InviteTarget Discord::GetInviteTarget()
+	{
+		std::lock_guard _(discordUpdateMutex);
+
+		if (const auto party = GetZWNetDiscordPartySnapshot())
+		{
+			if (party->visibility == "CLOSED")
+			{
+				return InviteTarget::Closed;
+			}
+
+			if (party->members >= 4)
+			{
+				return InviteTarget::Full;
+			}
+
+			// An invite-only party turns away anyone the backend wasn't told about.
+			const bool isOpen = party->visibility == "OPEN" && couldLastJoin && lastPartyId == "zwnet_" + party->id;
+			return isOpen ? InviteTarget::Current : InviteTarget::NeedsParty;
+		}
+
+		return couldLastJoin && !lastJoinSecret.empty() ? InviteTarget::Current : InviteTarget::NeedsParty;
+	}
+
+	void Discord::InviteFriend(const std::string& userId, const std::string& partyId, const std::string& joinSecret, std::function<void(bool)> completion)
+	{
+		{
+			std::lock_guard _(discordUpdateMutex);
+
+			friendInvitePartyId = partyId;
+			friendInviteSecret = joinSecret;
+			friendInviteUntil = std::chrono::steady_clock::now() + friendInviteLifetime;
+			isPresenceUpdateForced = true;
+		}
+
+		UpdateDiscord();
+
+		// Discord refuses an invite until it has the party's activity.
+		Scheduler::Once([userId, completion = std::move(completion)]
+		{
+			DiscordSocial::SendInvite(userId, completion);
+		}, Scheduler::Pipeline::MAIN, 1s);
+	}
+
 	static std::string BotsSuffix(const int bots)
 	{
 		if (bots == 1)
@@ -495,6 +649,18 @@ namespace Components
 		canJoin = false;
 	}
 
+	std::pair<std::string, std::string> Discord::GetActivity()
+	{
+		std::lock_guard activityLock(activityMutex);
+		return { activityDetails, activityState };
+	}
+
+	std::string Discord::GetAvatarUrl()
+	{
+		std::lock_guard activityLock(activityMutex);
+		return avatarUrl;
+	}
+
 	void Discord::UpdateDiscord()
 	{
 		std::lock_guard _(discordUpdateMutex);
@@ -505,6 +671,14 @@ namespace Components
 		}
 
 		Discord_RunCallbacks();
+
+		static bool couldShowThroughSocial = false;
+
+		if (const bool canShow = ShouldShowThroughSocial(); canShow != couldShowThroughSocial)
+		{
+			couldShowThroughSocial = canShow;
+			isPresenceUpdateForced = true;
+		}
 
 		bool isInGame = false;
 		bool isPrivateLobby = false;
@@ -774,10 +948,35 @@ namespace Components
 			details = "At the main menu";
 		}
 
+		{
+			std::lock_guard activityLock(activityMutex);
+			activityDetails = details;
+			activityState = state;
+		}
+
 		if (!joinSecretOverride.empty() && partyId == "zwnet_" + joinSecretOverridePartyId)
 		{
 			joinSecret = joinSecretOverride;
 			canJoin = true;
+		}
+		else if (!friendInvitePartyId.empty())
+		{
+			const auto party = GetZWNetDiscordPartySnapshot();
+			const bool isElsewhere = party ? party->id != friendInvitePartyId || party->visibility == "CLOSED" : canJoin;
+
+			if (isElsewhere || std::chrono::steady_clock::now() >= friendInviteUntil)
+			{
+				friendInvitePartyId.clear();
+				friendInviteSecret.clear();
+			}
+			else if (!party || party->members < 4)
+			{
+				partyId = "zwnet_" + friendInvitePartyId;
+				joinSecret = friendInviteSecret;
+				partySize = party ? party->members : 1;
+				partyMax = 4;
+				canJoin = true;
+			}
 		}
 
 		const auto now = std::time(nullptr);
@@ -785,7 +984,8 @@ namespace Components
 		const bool hasDataChanged = partyId != lastPartyId || joinSecret != lastJoinSecret || partySize != lastPartySize
 			|| partyMax != lastPartyMax || partyPrivacy != lastPartyPrivacy || canJoin != couldLastJoin;
 
-		if (!isPresenceUpdateForced && !hasActivityChanged && !hasDataChanged && now - lastUpdateTime < 1)
+		// Discord's newer connection keeps the activity by itself and limits updates.
+		if (!isPresenceUpdateForced && !hasActivityChanged && !hasDataChanged && (isShownThroughSocial || now - lastUpdateTime < 1))
 		{
 			return;
 		}
@@ -827,7 +1027,7 @@ namespace Components
 				}
 
 				return true;
-			}, Scheduler::Pipeline::ASYNC, 25ms);
+			}, Scheduler::Pipeline::MAIN, 25ms);
 
 			return;
 		}
@@ -920,6 +1120,23 @@ namespace Components
 				isPresenceUpdateForced = true;
 			}
 
+			DiscordSocial::Handlers handlers;
+			handlers.join = [](const std::string& joinSecret) { JoinGame(joinSecret.data()); };
+			handlers.joinRequest = [](const std::string& userId, const std::function<void()>& accept)
+			{
+				AnswerJoinRequest(userId, [accept](const int reply)
+				{
+					if (reply == DISCORD_REPLY_YES)
+					{
+						accept();
+					}
+				});
+			};
+			handlers.tokenNeeded = Friends::RenewDiscordToken;
+
+			DiscordSocial::Start(socialApplicationId, std::move(handlers));
+			Scheduler::Loop(DiscordSocial::Update, Scheduler::Pipeline::MAIN, 50ms);
+
 			UpdateDiscord();
 			Scheduler::Loop(UpdateDiscord, Scheduler::Pipeline::MAIN, 1s);
 		}, Scheduler::Pipeline::MAIN);
@@ -942,6 +1159,7 @@ namespace Components
 			}
 
 			++connectionGeneration;
+			DiscordSocial::Shutdown();
 			Discord_Shutdown();
 		});
 	}

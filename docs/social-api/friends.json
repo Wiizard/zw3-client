@@ -1,0 +1,45 @@
+{
+  "ok": true,
+  "friends": [
+    {
+      "discord_user_id": "100000000000000001",
+      "display_name": "Example",
+      "guid": "0123456789abcdef",
+      "online": false,
+      "presence": {
+        "gametype": null,
+        "join_secret": null,
+        "joinable": false,
+        "map": null,
+        "party_id": null,
+        "state": "offline",
+        "updated_at": null
+      },
+      "rank": {
+        "level": 33,
+        "prestige": 2,
+        "source": "latest_approved_match",
+        "updated_at": "2026-12-28T20:30:00"
+      },
+      "avatar_url": "https://cdn.discordapp.com/avatars/100000000000000001/0123456789abcdef0123456789abcdef.png?size=128",
+      "last_seen_at": "2026-12-28T20:45:00.000Z"
+    },
+    {
+      "discord_user_id": "100000000000000002",
+      "display_name": "New player",
+      "guid": "fedcba9876543210",
+      "online": false,
+      "presence": {
+        "gametype": null,
+        "join_secret": null,
+        "joinable": false,
+        "map": null,
+        "party_id": null,
+        "state": "offline",
+        "updated_at": null
+      },
+      "avatar_url": null,
+      "last_seen_at": null
+    }
+  ]
+}

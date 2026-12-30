@@ -201,6 +201,8 @@
     <ClInclude Include="..\src\Components\Modules\Remix\Dxt.hpp" />
     <ClInclude Include="..\src\Components\Modules\Remix\Engine.hpp" />
     <ClInclude Include="..\src\Components\Modules\Remix\FixedFunction.hpp" />
+    <ClInclude Include="..\src\Components\Modules\Remix\MaterialGlow.hpp" />
+    <ClInclude Include="..\src\Components\Modules\Remix\GlowTextures.hpp" />
     <ClInclude Include="..\src\Components\Modules\Remix\EffectNames.hpp" />
     <ClInclude Include="..\src\Components\Modules\Remix\Fog.hpp" />
     <ClInclude Include="..\src\Components\Modules\Remix\Hook.hpp" />
@@ -348,6 +350,8 @@
     <ClInclude Include="..\src\Components\Modules\RendererReflections.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererSceneDepth.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererScenePass.hpp" />
+    <ClInclude Include="..\src\Components\Modules\RendererRepeats.hpp" />
+    <ClInclude Include="..\src\Components\Modules\RendererRepeatsHooks.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererShadowSampler.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererShadowSize.hpp" />
     <ClInclude Include="..\src\Components\Modules\RendererShadowSoftness.hpp" />
@@ -627,6 +631,9 @@
     </ClCompile>
     <ClCompile Include="..\src\Components\Modules\Remix\FixedFunction.cpp">
       <ObjectFileName>$(IntDir)\RemixFixedFunction.obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="..\src\Components\Modules\Remix\GlowTextures.cpp">
+      <ObjectFileName>$(IntDir)\RemixGlowTextures.obj</ObjectFileName>
     </ClCompile>
     <ClCompile Include="..\src\Components\Modules\Remix\Fog.cpp">
       <ObjectFileName>$(IntDir)\RemixFog.obj</ObjectFileName>

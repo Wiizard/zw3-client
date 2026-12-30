@@ -12,6 +12,7 @@
 #include "Device.hpp"
 #include "Engine.hpp"
 #include "FixedFunction.hpp"
+#include "GlowTextures.hpp"
 #include "Hook.hpp"
 #include "Iw4.hpp"
 #include "Look.hpp"
@@ -294,7 +295,9 @@ namespace Components::Remix
 			const bool isSoftParticle = UsesSoftParticleFade(kind);
 			twin = isSoftParticle ? TryGetParticleColorMapTwin(sceneDevice, material)
 				: TryGetNonParticleColorMapTwin(sceneDevice, material);
-			const char* label = isEye ? "zombie eye" : kind == ScriptEffectKind::Ground ? "ground effect" : "zw3 script effect";
+			const char* label = isEye ? "zombie eye" : kind == ScriptEffectKind::Ground ? "ground effect"
+				: kind == ScriptEffectKind::Weapon ? "on the first person weapon"
+				: kind == ScriptEffectKind::Action ? "glow of a shot or moving thing" : "zw3 script effect";
 			std::uint64_t twinHash = 0;
 
 			if (twin && Device::TryGetTextureHash(twin, twinHash))
@@ -329,6 +332,34 @@ namespace Components::Remix
 			if (twin)
 			{
 				action = "hidden, the sky covers this moon";
+			}
+		}
+
+		if (!twin && sceneDevice)
+		{
+			struct Run
+			{
+				void* context;
+				void** iterator;
+				void* placement;
+				void* start;
+				void* end;
+				char result;
+			};
+
+			Run run{ context, iterator, placement, iterator[0], iterator[1], 0 };
+			const auto draw = [](void* arguments)
+			{
+				Run& surfaces = *static_cast<Run*>(arguments);
+				surfaces.iterator[0] = surfaces.start;
+				surfaces.iterator[1] = surfaces.end;
+				surfaces.result = originalTessMarks(surfaces.context, surfaces.iterator, surfaces.placement);
+			};
+
+			if (TryDrawEffectGlow(sceneDevice, material, nullptr, draw, &run))
+			{
+				RecordDumpEffect(sceneDevice, material, "Black Ops 3 effect with its own light");
+				return run.result;
 			}
 		}
 

@@ -318,6 +318,7 @@ namespace Components::Remix
 
 		SetDiSampleCount(config.remixDiSamples);
 		SetDrawDistance(config.remixDrawDistance);
+		SetPropReach(config.remixPropReach);
 
 		CullingTuning cullingTuning;
 		cullingTuning.radius = config.remixCullingRadius;

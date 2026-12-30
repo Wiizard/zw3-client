@@ -20,6 +20,7 @@
 #include "Culling.hpp"
 #include "DebugDraw.hpp"
 #include "Fog.hpp"
+#include "GlowTextures.hpp"
 #include "Sky.hpp"
 #include "Look.hpp"
 #include "Settings.hpp"
@@ -588,6 +589,26 @@ namespace Components::Remix
 		const auto material = ReadAt<std::uintptr_t>(state + Iw4::stateMaterial);
 		const bool isOutdoorMasked = IsOutdoorMaskedMaterial(material);
 		const ProfileScope scope(ProfileSection::ParticleClouds);
+
+		struct CloudDraw
+		{
+			void* context;
+			void** iterator;
+			void* start;
+		};
+
+		CloudDraw cloudDraw{ context, iterator, iterator[0] };
+		const auto drawCloud = [](void* arguments)
+		{
+			const CloudDraw& run = *static_cast<CloudDraw*>(arguments);
+			run.iterator[0] = run.start;
+			originalParticleCloudTess(run.context, run.iterator);
+		};
+
+		if (TryDrawEffectGlow(sceneDevice, material, &colour, drawCloud, &cloudDraw))
+		{
+			return;
+		}
 
 		if (TryDrawWeatherCloud(sceneDevice, cloud, material, isOutdoorMasked))
 		{
@@ -1361,6 +1382,26 @@ namespace Components::Remix
 
 		screen[0] = (x * 0.5f + 0.5f) * width;
 		screen[1] = (0.5f - y * 0.5f) * height;
+		return true;
+	}
+
+	bool TryGetViewCone(ViewCone& view)
+	{
+		if (!hasSceneMatrices || !hasCameraOrigin)
+		{
+			return false;
+		}
+
+		// Clip w grows towards the front, whichever way the view's third axis points.
+		const float side = sceneProjection.m[2][3] < 0.0f ? -1.0f : 1.0f;
+
+		for (int axis = 0; axis < 3; ++axis)
+		{
+			view.origin[axis] = cameraOrigin[axis];
+			view.forward[axis] = side * sceneView.m[axis][2];
+		}
+
+		view.halfAngle = ViewHalfAngle(sceneProjection.m[0][0], sceneProjection.m[1][1]);
 		return true;
 	}
 

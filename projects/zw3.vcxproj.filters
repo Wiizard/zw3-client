@@ -234,6 +234,12 @@
     <ClInclude Include="..\src\Components\Modules\Remix\FixedFunction.hpp">
       <Filter>Components\Modules\Remix</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\Remix\MaterialGlow.hpp">
+      <Filter>Components\Modules\Remix</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\Remix\GlowTextures.hpp">
+      <Filter>Components\Modules\Remix</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\Components\Modules\Remix\EffectNames.hpp">
       <Filter>Components\Modules\Remix</Filter>
     </ClInclude>
@@ -667,6 +673,12 @@
       <Filter>Components\Modules</Filter>
     </ClInclude>
     <ClInclude Include="..\src\Components\Modules\RendererScenePass.hpp">
+      <Filter>Components\Modules</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\RendererRepeats.hpp">
+      <Filter>Components\Modules</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\Components\Modules\RendererRepeatsHooks.hpp">
       <Filter>Components\Modules</Filter>
     </ClInclude>
     <ClInclude Include="..\src\Components\Modules\RendererShadowSampler.hpp">
@@ -1330,6 +1342,9 @@
       <Filter>Components\Modules\Remix</Filter>
     </ClCompile>
     <ClCompile Include="..\src\Components\Modules\Remix\FixedFunction.cpp">
+      <Filter>Components\Modules\Remix</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\Components\Modules\Remix\GlowTextures.cpp">
       <Filter>Components\Modules\Remix</Filter>
     </ClCompile>
     <ClCompile Include="..\src\Components\Modules\Remix\Fog.cpp">

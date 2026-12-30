@@ -17,6 +17,7 @@
 #include "Core.hpp"
 #include "CutoutDecalPolicy.hpp"
 #include "Device.hpp"
+#include "EffectNames.hpp"
 #include "Engine.hpp"
 #include "Iw4.hpp"
 #include "Api.hpp"
@@ -844,20 +845,7 @@ namespace Components::Remix
 			return { static_cast<int>(TextureTag::Particle), false };
 		}
 
-		const bool isWeaponEffect = ContainsAny(name, { "muzzle", "muz_", "flash", "impact", "spark", "explosion",
-			"explo", "blood", "bullet", "shell", "tracer", "fire", "flame", "smoke", "debris", "dust", "wind_",
-			"eyeglow", "eye_glow", "phosphor", "_trail", "thermal" });
-		const bool isGlowCard = ContainsAny(name, { "flare", "lensflare", "lenseflare", "corona", "halo",
-			"sun_flare", "spotlight_beam", "floodlight", "lightglow", "light_godray", "godray_dim", "long_ray" })
-			&& !isWeaponEffect;
-
-		if (region == 2 && isGlowCard)
-		{
-			return { static_cast<int>(TextureTag::Ignore), false };
-		}
-
-		if (region == 2 && Contains(techniqueSet, "falloff") && isAdditiveOrScreen && !isWeaponEffect
-			&& !Contains(name, "wind"))
+		if (region == 2 && IsLampGlowMaterial(name, techniqueSet, isAdditiveOrScreen))
 		{
 			return { static_cast<int>(TextureTag::Ignore), false };
 		}

@@ -47,6 +47,7 @@ public static class PostFxCompiler
 
 $passes = @(
 	@('Quad', 'vs_3_0'),
+	@('ModelDepth', 'ps_3_0'),
 	@('Occlusion', 'ps_3_0'),
 	@('OcclusionLight', 'ps_3_0'),
 	@('OcclusionBlur', 'ps_3_0'),

@@ -1,8 +1,5 @@
 #pragma once
 
-#include <shared_mutex>
-#include <unordered_set>
-
 #include "FloorReflection.hpp"
 #include "ModelMaterial.hpp"
 #include "RendererUpgrades.hpp"
@@ -26,8 +23,15 @@ namespace Components::RendererMaterials
 	// What the last frame's floors mirrored, null when nothing looked for it
 	inline IDirect3DTexture9* floorReflections = nullptr;
 
-	inline std::shared_mutex mutex;
-	inline std::unordered_set<const IDirect3DPixelShader9*> pairs;
+	// The switches as they stood when the frame began. The engine sets a shader thousands of times in one
+	struct Wanted
+	{
+		bool materials = false;
+		bool surfaceDetail = false;
+		bool softEffects = false;
+	};
+
+	inline Wanted wanted;
 
 	// What the engine holds in place of its shader. Both go when it lets go of this one.
 	class Pair final : public IDirect3DPixelShader9
@@ -38,8 +42,13 @@ namespace Components::RendererMaterials
 		Pair(IDirect3DPixelShader9* original_, IDirect3DPixelShader9* improved_, IDirect3DPixelShader9* reflecting_, IDirect3DPixelShader9* grainOnly_, Kind kind_, bool readsGrain_)
 			: kind(kind_), readsGrain(readsGrain_), original(original_), improved(improved_), reflecting(reflecting_), grainOnly(grainOnly_)
 		{
-			const std::unique_lock lock(mutex);
-			pairs.insert(this);
+			methods = MethodsOf(this);
+		}
+
+		// Tells a pair from a shader of the device. No two classes share their table of methods
+		static bool Is(const IDirect3DPixelShader9* shader)
+		{
+			return MethodsOf(shader) == methods.load(std::memory_order_acquire);
 		}
 
 		HRESULT WINAPI QueryInterface(REFIID id, void** object) override
@@ -92,16 +101,18 @@ namespace Components::RendererMaterials
 	private:
 		~Pair()
 		{
-			{
-				const std::unique_lock lock(mutex);
-				pairs.erase(this);
-			}
-
 			if (grainOnly) grainOnly->Release();
 			if (reflecting) reflecting->Release();
 			improved->Release();
 			original->Release();
 		}
+
+		static const void* MethodsOf(const IDirect3DPixelShader9* shader)
+		{
+			return *reinterpret_cast<const void* const*>(shader);
+		}
+
+		inline static std::atomic<const void*> methods = nullptr;
 
 		std::atomic_ulong references = 1;
 		IDirect3DPixelShader9* original;
@@ -279,6 +290,9 @@ namespace Components::RendererMaterials
 	{
 		static bool hasFailed = false;
 
+		const auto isWanted = [](const Dvar::Var& dvar) { return dvar.IsValid() && dvar.Get<bool>() && RendererUpgrades::IsOn(); };
+		wanted = { isWanted(r_zw3Materials), isWanted(r_zw3SurfaceDetail), isWanted(r_zw3SoftEffects) };
+
 		if (!device || hasFailed || (!grain && !RendererUpgrades::IsOn()))
 		{
 			return;
@@ -312,36 +326,29 @@ namespace Components::RendererMaterials
 	// The device knows nothing of pairs, it always gets one of the two
 	inline HRESULT WINAPI SetPixelShader(IDirect3DDevice9* device, IDirect3DPixelShader9* shader)
 	{
-		if (shader)
+		if (shader && Pair::Is(shader))
 		{
-			const std::shared_lock lock(mutex);
+			const auto* const pair = static_cast<const Pair*>(shader);
+			const bool isWall = pair->kind == Kind::Wall;
+			const bool hasGrain = wanted.surfaceDetail;
+			const bool hasGloss = wanted.materials && (!isWall || pair->GetGrainOnly());
+			const bool isImproved = pair->kind == Kind::Effect ? wanted.softEffects : isGrainReady && (hasGloss || (isWall && hasGrain));
+			const bool isGrainOnly = isWall && !hasGloss && pair->GetGrainOnly();
 
-			if (pairs.contains(shader))
+			if (isImproved && isWall && !isGrainOnly && floorReflections && pair->GetReflecting())
 			{
-				const auto* const pair = static_cast<const Pair*>(shader);
-				const bool isWall = pair->kind == Kind::Wall;
-				const auto isWanted = [](const Dvar::Var& dvar) { return dvar.IsValid() && dvar.Get<bool>(); };
-				const bool hasGrain = isWanted(r_zw3SurfaceDetail);
-				const bool isEffect = pair->kind == Kind::Effect;
-				const bool hasGloss = isWanted(r_zw3Materials) && (!isWall || pair->GetGrainOnly());
-				const bool isImproved = RendererUpgrades::IsOn() && (isEffect ? isWanted(r_zw3SoftEffects) : isGrainReady && (hasGloss || (isWall && hasGrain)));
-				const bool isGrainOnly = isWall && !hasGloss && pair->GetGrainOnly();
-
-				if (isImproved && isWall && !isGrainOnly && floorReflections && pair->GetReflecting())
-				{
-					device->SetTexture(SurfaceDetail::unit, hasGrain ? grain : noGrain);
-					device->SetTexture(FloorReflection::unit, floorReflections);
-					return device->SetPixelShader(pair->GetReflecting());
-				}
-
-				if (isImproved && pair->readsGrain)
-				{
-					// The engine may have emptied the unit since the last one
-					device->SetTexture(SurfaceDetail::unit, hasGrain ? grain : noGrain);
-				}
-
-				shader = isImproved && isGrainOnly ? pair->GetGrainOnly() : pair->Get(isImproved);
+				device->SetTexture(SurfaceDetail::unit, hasGrain ? grain : noGrain);
+				device->SetTexture(FloorReflection::unit, floorReflections);
+				return device->SetPixelShader(pair->GetReflecting());
 			}
+
+			if (isImproved && pair->readsGrain)
+			{
+				// The engine may have emptied the unit since the last one
+				device->SetTexture(SurfaceDetail::unit, hasGrain ? grain : noGrain);
+			}
+
+			shader = isImproved && isGrainOnly ? pair->GetGrainOnly() : pair->Get(isImproved);
 		}
 
 		return device->SetPixelShader(shader);

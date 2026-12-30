@@ -22,6 +22,7 @@
 #include "Components/Modules/Logger.hpp"
 #include "Components/Modules/Menus.hpp"
 #include "Components/Modules/Renderer.hpp"
+#include "Components/Modules/RendererModelDepth.hpp"
 #include "Components/Modules/Scheduler.hpp"
 #include "Components/Modules/UIScript.hpp"
 #include "Components/Modules/Window.hpp"
@@ -333,6 +334,7 @@ namespace Components::Remix
 
 	void Remix::OnDeviceCreated([[maybe_unused]] IDirect3DDevice9* device)
 	{
+		RendererModelDepth::Remove();
 		InstallHooks();
 		Engine::InstallPrePostHook(&OnPostEffectsBegin);
 	}

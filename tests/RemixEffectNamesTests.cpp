@@ -36,6 +36,15 @@ int main()
 			if (ClassifyScriptEffectName(name) != ScriptEffectKind::None)
 				throw std::runtime_error("An unrelated effect bypassed its normal filtering");
 		}
+		if (!IsLampGlowMaterial("smc_t5/zombie_coast/material/gfx_fxt_light_flare_halogen", "effect_zfeather_add", true)
+			|| !IsLampGlowMaterial("gfx_fxt_light_headlight_z20", "sac_t5_fx_falloff_nofog", true))
+			throw std::runtime_error("The glow card of a lamp is no longer recognised");
+		if (IsLampGlowMaterial("gfx_fxt_fire_anim_fuel_gr", "sac_t5_fx_falloff_nofog", true)
+			|| IsLampGlowMaterial("gfx_muzzle_flare", "effect_add", true)
+			|| IsLampGlowMaterial("gfx_fxt_smk_def_1", "sac_fx_falloff_blend", false))
+			throw std::runtime_error("Fire, a muzzle flash or smoke was taken for the glow card of a lamp");
+		if (UsesSoftParticleFade(ScriptEffectKind::Weapon) || !UsesSoftParticleFade(ScriptEffectKind::Action))
+			throw std::runtime_error("A glow on the first person weapon must not fade against that weapon");
 		EffectSurfaces surfaces;
 		const int eyeIndices = 0;
 		const int ashIndices = 0;

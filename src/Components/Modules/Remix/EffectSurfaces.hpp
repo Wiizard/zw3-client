@@ -11,11 +11,15 @@ namespace Components::Remix
 		Particle,
 		Eye,
 		Ground,
+		// A glow of a shot, an explosion or something that moves, which the rule for lamp glows would hide.
+		Action,
+		// Glows and flashes on the first person weapon.
+		Weapon,
 	};
 
 	inline bool UsesSoftParticleFade(ScriptEffectKind kind)
 	{
-		return kind == ScriptEffectKind::Particle;
+		return kind == ScriptEffectKind::Particle || kind == ScriptEffectKind::Action;
 	}
 
 	// Access is synchronized by the caller along with the effect-definition cache.

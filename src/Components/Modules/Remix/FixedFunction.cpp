@@ -26,6 +26,7 @@
 #include "Dxt.hpp"
 #include "EffectNames.hpp"
 #include "Engine.hpp"
+#include "GlowTextures.hpp"
 #include "Hook.hpp"
 #include "Iw4.hpp"
 #include "Look.hpp"
@@ -135,6 +136,7 @@ namespace Components::Remix
 		UINT firstVertex = 0;
 		UINT vertexCount = 0;
 		unsigned drawnScene = 0;
+		unsigned glowScene = 0;
 		BatchDrawState drawState;
 		bool isDoubleSided = false;
 		unsigned removedTwins = 0;
@@ -336,7 +338,10 @@ namespace Components::Remix
 	static std::unordered_map<std::uintptr_t, IDirect3DTexture9*> reticleTextures;
 	static std::unordered_map<std::uintptr_t, IDirect3DTexture9*> waterTextures;
 	static bool isPulledTowardEye = false;
+	// The second, emissive draw of a material that glows. It must not count as the draw of the material itself.
+	static bool isGlowPass = false;
 	static constexpr float illuminatedLayerKeep = 0.99f;
+	static constexpr float glowLayerKeep = 0.998f;
 	static unsigned long long reticleDraws = 0;
 	static unsigned long long reticleFailures = 0;
 	static unsigned long long reticleLogScene = 0;
@@ -1722,7 +1727,7 @@ namespace Components::Remix
 	{
 		D3DVIEWPORT9 viewport{};
 
-		if (SUCCEEDED(device->GetViewport(&viewport)) && viewport.MaxZ <= viewmodelMaxZ)
+		if (!isGlowPass && SUCCEEDED(device->GetViewport(&viewport)) && viewport.MaxZ <= viewmodelMaxZ)
 		{
 			NoteViewmodelTexture(device);
 		}
@@ -2006,8 +2011,11 @@ namespace Components::Remix
 			return;
 		}
 
-		batch->drawnScene = sceneNumber;
-		RecordBatchDrawState(device, batch->drawState);
+		if (!isGlowPass)
+		{
+			batch->drawnScene = sceneNumber;
+			RecordBatchDrawState(device, batch->drawState);
+		}
 
 		DWORD cullMode = D3DCULL_CCW;
 
@@ -3535,6 +3543,8 @@ namespace Components::Remix
 		return &found->second;
 	}
 
+	static void PullTowardEye(IDirect3DDevice9* device, D3DMATRIX& world);
+
 	static void DrawStaticModelGroup(IDirect3DDevice9* device, void* context, void** list)
 	{
 		MaterialBatch* staticBatch = TryGetStaticBatch(context);
@@ -3545,12 +3555,25 @@ namespace Components::Remix
 			staticBatch->drawnScene = sceneNumber;
 		}
 
-		if (staticBatch && staticBatch->drawnScene != sceneNumber)
-		{
-			staticBatch->drawnScene = sceneNumber;
-			RecordBatchDrawState(device, staticBatch->drawState);
+		const bool isBatchDue = staticBatch
+			&& (isGlowPass ? staticBatch->glowScene : staticBatch->drawnScene) != sceneNumber;
 
-			device->SetTransform(D3DTS_WORLD, &identity);
+		if (isBatchDue)
+		{
+			D3DMATRIX world = identity;
+
+			if (isGlowPass)
+			{
+				staticBatch->glowScene = sceneNumber;
+				PullTowardEye(device, world);
+			}
+			else
+			{
+				staticBatch->drawnScene = sceneNumber;
+				RecordBatchDrawState(device, staticBatch->drawState);
+			}
+
+			device->SetTransform(D3DTS_WORLD, &world);
 			device->SetStreamSource(0, staticBatchVertexBuffer, 0, static_cast<UINT>(sizeof(WorldVertex)));
 			device->SetIndices(staticBatchIndexBuffer);
 			DrawPropChunks(device, *staticBatch, true);
@@ -3601,7 +3624,12 @@ namespace Components::Remix
 					bigPropDrawnScene[drawInstIndex] = sceneNumber;
 				}
 
-				const D3DMATRIX placement = StaticModelMatrix(drawInsts + drawInstIndex * Iw4::smodelDrawInstStride);
+				D3DMATRIX placement = StaticModelMatrix(drawInsts + drawInstIndex * Iw4::smodelDrawInstStride);
+
+				if (isGlowPass)
+				{
+					PullTowardEye(device, placement);
+				}
 
 				if (isPerPlant)
 				{
@@ -3728,6 +3756,7 @@ namespace Components::Remix
 		D3DMATRIX view = identity;
 		device->GetTransform(D3DTS_VIEW, &view);
 
+		const float keep = isGlowPass ? glowLayerKeep : illuminatedLayerKeep;
 		float eye[3];
 
 		for (int axis = 0; axis < 3; ++axis)
@@ -3737,10 +3766,10 @@ namespace Components::Remix
 
 		for (int column = 0; column < 3; ++column)
 		{
-			world.m[0][column] *= illuminatedLayerKeep;
-			world.m[1][column] *= illuminatedLayerKeep;
-			world.m[2][column] *= illuminatedLayerKeep;
-			world.m[3][column] = world.m[3][column] * illuminatedLayerKeep + eye[column] * (1.0f - illuminatedLayerKeep);
+			world.m[0][column] *= keep;
+			world.m[1][column] *= keep;
+			world.m[2][column] *= keep;
+			world.m[3][column] = world.m[3][column] * keep + eye[column] * (1.0f - keep);
 		}
 	}
 
@@ -4319,6 +4348,13 @@ namespace Components::Remix
 
 			const bool hasEntity = ((drawSurf >> Engine::CurrentDrawSurfLayout().hasEntityBit) & 1) != 0;
 			const bool isLocalBody = IsLocalBodyRecord(backEnd, record, hasEntity);
+
+			if (isGlowPass && isLocalBody)
+			{
+				++cursor;
+				continue;
+			}
+
 			UpdateBodyTexture(device, bodySwap, isLocalBody, groupMaterial);
 
 			const auto surface = ReadAt<std::uintptr_t>(record + Iw4::modelSurfaceXSurface);
@@ -4586,8 +4622,13 @@ namespace Components::Remix
 
 			changeDepthRange(reinterpret_cast<void*>(state), SkinnedDepthRange(backEnd, record, cameraView));
 			const bool isLocalBody = IsLocalBodyRecord(backEnd, record, true);
-			UpdateBodyTexture(device, bodySwap, isLocalBody, groupMaterial);
-			DrawSkinnedSurface(device, record, isLocalBody);
+
+			// The player's own body stays hidden from the camera, its glow would not.
+			if (!isGlowPass || !isLocalBody)
+			{
+				UpdateBodyTexture(device, bodySwap, isLocalBody, groupMaterial);
+				DrawSkinnedSurface(device, record, isLocalBody);
+			}
 
 			++cursor;
 		}
@@ -5773,6 +5814,7 @@ namespace Components::Remix
 
 		ignoredTwins.clear();
 		fakeLightVolumes.clear();
+		ReleaseGlowTextures();
 
 		for (auto& entry : particleTwins)
 		{
@@ -5832,6 +5874,86 @@ namespace Components::Remix
 		}
 
 		waterTextures.clear();
+	}
+
+	// Weapons, characters and props with a glow of their own (the coils of the Paralyzer, the crystals of the staffs,
+	// the Black Ops 3 weapons) get it from a second texture their program adds. It is drawn over them as light here,
+	// which follows the heat and the charge of a weapon without a new material for Remix.
+	static void DrawGlowPass(IDirect3DDevice9* device, void* context, void** iterator, void* const* groupStart,
+		GroupDrawer drawGroup, std::uintptr_t material, const DumpRow& groupRow)
+	{
+		IDirect3DTexture9* glow = TryGetModelGlowTexture(device, material);
+
+		if (!glow)
+		{
+			return;
+		}
+
+		static constexpr D3DRENDERSTATETYPE renderStates[] = { D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND,
+			D3DRS_ALPHATESTENABLE };
+		static constexpr DWORD glowRenderValues[] = { TRUE, D3DBLEND_SRCALPHA, D3DBLEND_ONE, FALSE };
+		static constexpr D3DTEXTURESTAGESTATETYPE stageStates[] = { D3DTSS_COLOROP, D3DTSS_COLORARG1, D3DTSS_ALPHAOP,
+			D3DTSS_ALPHAARG1 };
+		static constexpr DWORD glowStageValues[] = { D3DTOP_SELECTARG1, D3DTA_TEXTURE, D3DTOP_SELECTARG1, D3DTA_TEXTURE };
+		DWORD renderValues[std::size(renderStates)] = {};
+		DWORD stageValues[std::size(stageStates)] = {};
+		IDirect3DBaseTexture9* groupTexture = nullptr;
+		device->GetTexture(0, &groupTexture);
+
+		for (std::size_t i = 0; i < std::size(renderStates); ++i)
+		{
+			device->GetRenderState(renderStates[i], &renderValues[i]);
+			device->SetRenderState(renderStates[i], glowRenderValues[i]);
+		}
+
+		for (std::size_t i = 0; i < std::size(stageStates); ++i)
+		{
+			device->GetTextureStageState(0, stageStates[i], &stageValues[i]);
+			device->SetTextureStageState(0, stageStates[i], glowStageValues[i]);
+		}
+
+		device->SetTexture(0, glow);
+		isGlowPass = true;
+		isPulledTowardEye = true;
+
+		D3DMATRIX world = identity;
+		PullTowardEye(device, world);
+		device->SetTransform(D3DTS_WORLD, &world);
+
+		if (isDumping)
+		{
+			DumpRow row = groupRow;
+			row.draws = 1;
+			CopyName(row.action, sizeof(row.action), "glow of the material as light");
+			dumpRows.push_back(row);
+		}
+
+		void* const groupEnd[2] = { iterator[0], iterator[1] };
+		iterator[0] = groupStart[0];
+		iterator[1] = groupStart[1];
+		drawGroup(device, context, iterator);
+		iterator[0] = groupEnd[0];
+		iterator[1] = groupEnd[1];
+
+		isGlowPass = false;
+		isPulledTowardEye = false;
+
+		for (std::size_t i = 0; i < std::size(stageStates); ++i)
+		{
+			device->SetTextureStageState(0, stageStates[i], stageValues[i]);
+		}
+
+		for (std::size_t i = 0; i < std::size(renderStates); ++i)
+		{
+			device->SetRenderState(renderStates[i], renderValues[i]);
+		}
+
+		device->SetTexture(0, groupTexture);
+
+		if (groupTexture)
+		{
+			groupTexture->Release();
+		}
 	}
 
 	static void DrawFixedFunction(void* context, void** iterator, GroupDrawer drawGroup, const char* kind)
@@ -6182,8 +6304,14 @@ namespace Components::Remix
 			CaptureDumpDeviceState(device, dumpRow);
 		}
 
+		void* const groupStart[2] = { iterator[0], iterator[1] };
 		drawGroup(device, context, iterator);
 		isAlienGroup = false;
+
+		if (!isReticle && !isIlluminatedLayer && !isWaterSurface)
+		{
+			DrawGlowPass(device, context, iterator, groupStart, drawGroup, material, dumpRow);
+		}
 
 		if (isNeonPulsing)
 		{
@@ -6617,6 +6745,24 @@ namespace Components::Remix
 	static constexpr const char* effectElemTypeNames[] = { "billboard", "oriented", "tail", "trail", "cloud", "sparkcloud",
 		"sparkfountain", "model", "light", "spotlight", "sound", "decal", "runner" };
 
+	// The two hands have model numbers of their own.
+	static constexpr std::uint32_t noModel = 0xFFF;
+	static constexpr std::uint32_t rightHandModel = 0x800;
+	static constexpr std::uint32_t leftHandModel = 0x801;
+
+	// The model an effect is attached to, read as FX_StopBoltedEffect does.
+	static std::uint32_t GetEffectModel(std::uintptr_t system, std::uintptr_t effect)
+	{
+		constexpr std::uintptr_t effectBolt = 40;
+		constexpr std::uintptr_t systemBolts = 416;
+		constexpr std::uintptr_t boltStride = 32;
+		constexpr std::uint8_t noBolt = 0xFF;
+		const auto bolt = effect ? ReadAt<std::uint8_t>(effect + effectBolt) : noBolt;
+		const auto bolts = ReadAt<std::uintptr_t>(system + systemBolts);
+
+		return bolt != noBolt && bolts ? ReadAt<std::uint32_t>(bolts + boltStride * bolt) & 0xFFF : noModel;
+	}
+
 	static void WriteEffectElemsUnsafe(std::FILE* file, std::uintptr_t elemDefs, const char* list,
 		std::uint16_t handle, std::uintptr_t elemsBase)
 	{
@@ -6662,8 +6808,9 @@ namespace Components::Remix
 			const float dy = origin[1] - camera[1];
 			const float dz = origin[2] - camera[2];
 
-			std::fprintf(file, "%s\tstatus 0x%08X\tat %.0f %.0f %.0f\tdistance %.0f\n", name ? name : "?", status, origin[0],
-				origin[1], origin[2], std::sqrt(dx * dx + dy * dy + dz * dz));
+			std::fprintf(file, "%s\tstatus 0x%08X\tat %.0f %.0f %.0f\tdistance %.0f\tmodel 0x%03X\n", name ? name : "?",
+				status, origin[0], origin[1], origin[2], std::sqrt(dx * dx + dy * dy + dz * dz),
+				GetEffectModel(system, effect));
 
 			if (!definition)
 			{
@@ -6703,6 +6850,7 @@ namespace Components::Remix
 	static constexpr std::uintptr_t fxSystemPendingIndices = 352;
 	static constexpr std::uintptr_t fxSystemPendingIndexCount = 360;
 	static constexpr std::uintptr_t fxSystemPendingMaterial = 368;
+
 
 	static ScriptEffectKind GetScriptEffectKind(std::uintptr_t definition)
 	{
@@ -6926,6 +7074,203 @@ namespace Components::Remix
 		}
 	}
 
+	static std::uint32_t ReadEffectStateBits(std::uintptr_t material, int word)
+	{
+		const auto entry = ReadAt<std::uint8_t>(material + Iw4::materialStateBitsEntry + Iw4::techniqueEmissive);
+		const auto stateBits = ReadAt<std::uintptr_t>(material + Iw4::materialStateBitsTable);
+		const bool hasBits = stateBits && entry < ReadAt<std::uint8_t>(material + Iw4::materialStateBitsCount);
+
+		return hasBits ? ReadAt<std::uint32_t>(stateBits + entry * Iw4::stateBitsStride + 4 * word) : 0;
+	}
+
+	// The effect of a shot or an explosion, or one that is attached to something, as opposed to the lamps of the map.
+	static bool IsActionEffect(std::uintptr_t effect, std::uint32_t boltedTo)
+	{
+		constexpr std::uintptr_t elemDefCountLooping = 20;
+		const auto definition = ReadAt<std::uintptr_t>(effect);
+
+		return boltedTo != noModel || (definition && ReadAt<int>(definition + elemDefCountLooping) == 0);
+	}
+
+	static bool IsDepthTested(std::uintptr_t material)
+	{
+		constexpr std::uint32_t depthTestDisabled = 0x2;
+		return (ReadEffectStateBits(material, 1) & depthTestDisabled) == 0;
+	}
+
+	static bool IsAdditiveEffect(std::uintptr_t material)
+	{
+		constexpr std::uint32_t additiveBlend = 0x122;
+		constexpr std::uint32_t screenBlend = 0x12A;
+		const std::uint32_t blend = ReadEffectStateBits(material, 0) & Iw4::stateBitsBlendMask;
+
+		return blend == additiveBlend || blend == screenBlend;
+	}
+
+	// The game lays many pale sprites over each other and adds what the screen shows. Remix adds their light, where a
+	// pale colour is close to nothing, so a glow made of ten of them would hardly be seen. With their colour and opacity
+	// taken as light, sprites that add up to full brightness in the game do so here. The lamps on a weapon, drawn without
+	// a depth test, are ten and more faint sprites in one place and need more than that.
+	static void LiftPaleSprites(bool isWeaponLamp, std::uintptr_t vertices, const std::uint16_t* indices,
+		std::uint32_t indexCount)
+	{
+		// One factor for all of a colour, by its strongest channel, keeps its tint.
+		static const std::array<float, 256> lift = []
+		{
+			std::array<float, 256> factors{};
+
+			for (std::size_t i = 1; i < factors.size(); ++i)
+			{
+				factors[i] = std::pow(static_cast<float>(i) / 255.0f, 1.0f / 2.2f - 1.0f);
+			}
+
+			return factors;
+		}();
+
+		const auto scaled = [](std::uint8_t value, float factor)
+		{
+			return static_cast<std::uint8_t>(std::min(static_cast<float>(value) * factor + 0.5f, 255.0f));
+		};
+
+		constexpr std::uintptr_t vertexColour = 16;
+		constexpr int opacity = 3;
+		constexpr float weaponLampOpacity = 4.0f;
+		const auto [first, last] = std::minmax_element(indices, indices + indexCount);
+
+		for (std::uint32_t vertex = *first; vertex <= *last; ++vertex)
+		{
+			auto* colour = reinterpret_cast<std::uint8_t*>(vertices + codeMeshVertexStride * vertex + vertexColour);
+			const float factor = lift[std::max({ colour[0], colour[1], colour[2] })];
+
+			for (int channel = 0; channel < 3; ++channel)
+			{
+				colour[channel] = scaled(colour[channel], factor);
+			}
+
+			colour[opacity] = scaled(colour[opacity], isWeaponLamp ? weaponLampOpacity : lift[colour[opacity]]);
+		}
+	}
+
+	static bool IsHiddenLampGlow(std::uintptr_t material)
+	{
+		const char* name = ReadAt<const char*>(material);
+		const auto techniqueSet = ReadAt<std::uintptr_t>(material + Iw4::materialTechniqueSet);
+		const char* techniqueSetName = techniqueSet ? ReadAt<const char*>(techniqueSet) : nullptr;
+
+		return name && techniqueSetName && IsLampGlowMaterial(name, techniqueSetName, IsAdditiveEffect(material));
+	}
+
+	// Remix draws the first person weapon at half its distance (rtx.viewModel.scale), so what glows on it would be hidden
+	// behind it, and it knows no draw without a depth test. Moved toward the eye, the effect keeps its place and size on
+	// the screen and stays at the weapon, or lies over it where the game tests no depth.
+	static void PullToWeapon(std::uintptr_t material, std::uintptr_t vertices, const std::uint16_t* indices,
+		std::uint32_t indexCount)
+	{
+		constexpr float weaponScale = 0.5f;
+		constexpr float overWeapon = 0.35f;
+		float eye[3];
+
+		if (!TryGetCameraOrigin(eye))
+		{
+			return;
+		}
+
+		const float scale = IsDepthTested(material) ? weaponScale : overWeapon;
+		const auto [first, last] = std::minmax_element(indices, indices + indexCount);
+
+		for (std::uint32_t vertex = *first; vertex <= *last; ++vertex)
+		{
+			auto* position = reinterpret_cast<float*>(vertices + codeMeshVertexStride * vertex);
+
+			for (int axis = 0; axis < 3; ++axis)
+			{
+				position[axis] = eye[axis] + (position[axis] - eye[axis]) * scale;
+			}
+		}
+	}
+
+	// Gives the last indices of the open surface a surface of their own, which the render thread draws as this kind.
+	static void SplitCodeSurf(std::uintptr_t system, std::uintptr_t codeSurfs, std::uint32_t first, ScriptEffectKind kind)
+	{
+		auto& pendingIndices = *reinterpret_cast<std::uintptr_t*>(system + fxSystemPendingIndices);
+		auto& pendingCount = *reinterpret_cast<std::uint32_t*>(system + fxSystemPendingIndexCount);
+		const auto material = ReadAt<std::uintptr_t>(system + fxSystemPendingMaterial);
+		const std::uintptr_t ownIndices = pendingIndices + sizeof(std::uint16_t) * first;
+		const std::uint32_t ownCount = pendingCount - first;
+
+		pendingCount = first;
+		ClosePendingCodeSurf(system, codeSurfs);
+
+		{
+			std::lock_guard lock(scriptEffectMutex);
+			scriptSurfaces.Add(reinterpret_cast<const void*>(ownIndices), kind);
+		}
+
+		pendingIndices = ownIndices;
+		pendingCount = ownCount;
+		*reinterpret_cast<std::uintptr_t*>(system + fxSystemPendingMaterial) = material;
+		ClosePendingCodeSurf(system, codeSurfs);
+	}
+
+	static void DrawPlainElement(std::uintptr_t elemDef, std::uintptr_t elem, std::uintptr_t drawState, std::uintptr_t system,
+		std::uintptr_t codeSurfs, std::uintptr_t effect)
+	{
+		const auto countBefore = codeSurfs ? ReadAt<std::uint32_t>(system + fxSystemPendingIndexCount) : 0;
+		const auto indicesBefore = codeSurfs ? ReadAt<std::uintptr_t>(system + fxSystemPendingIndices) : 0;
+		originalDrawElement(elemDef, elem, drawState);
+
+		const auto count = codeSurfs ? ReadAt<std::uint32_t>(system + fxSystemPendingIndexCount) : 0;
+		const auto material = count ? ReadAt<std::uintptr_t>(system + fxSystemPendingMaterial) : 0;
+
+		if (!material || IsRasterMenuRendering())
+		{
+			return;
+		}
+
+		// The element either went on with the surface that was open or began a new one.
+		const auto indices = ReadAt<std::uintptr_t>(system + fxSystemPendingIndices);
+		const std::uint32_t first = indices == indicesBefore && count >= countBefore ? countBefore : 0;
+		const auto vertices = ReadAt<std::uintptr_t>(codeSurfs + codeSurfsVertices);
+		const auto* elementIndices = reinterpret_cast<const std::uint16_t*>(indices) + first;
+
+		if (count == first || !vertices)
+		{
+			return;
+		}
+
+		const bool hasOwnGlow = IsEffectGlowMaterial(material);
+		const std::uint32_t boltedTo = GetEffectModel(system, effect);
+		const bool isOnWeapon = boltedTo == rightHandModel || boltedTo == leftHandModel;
+		const bool isAction = effect && IsActionEffect(effect, boltedTo);
+
+		if (isOnWeapon)
+		{
+			PullToWeapon(material, vertices, elementIndices, count - first);
+		}
+
+		if (hasOwnGlow)
+		{
+			ApplyEffectVertexGlow(material, vertices, elementIndices, count - first);
+			return;
+		}
+
+		const bool isAdditive = isAction && IsAdditiveEffect(material);
+
+		if (isAdditive)
+		{
+			LiftPaleSprites(isOnWeapon && !IsDepthTested(material), vertices, elementIndices, count - first);
+		}
+
+		if (isOnWeapon && isAdditive)
+		{
+			SplitCodeSurf(system, codeSurfs, first, ScriptEffectKind::Weapon);
+		}
+		else if (isAction && IsHiddenLampGlow(material))
+		{
+			SplitCodeSurf(system, codeSurfs, first, ScriptEffectKind::Action);
+		}
+	}
+
 	static void __fastcall DrawElementDetour(std::uintptr_t elemDef, std::uintptr_t elem, std::uintptr_t drawState)
 	{
 		const auto system = ReadAt<std::uintptr_t>(drawState);
@@ -6941,7 +7286,7 @@ namespace Components::Remix
 
 		if (kind == ScriptEffectKind::None || !originalDrawSpriteElems)
 		{
-			originalDrawElement(elemDef, elem, drawState);
+			DrawPlainElement(elemDef, elem, drawState, system, codeSurfs, effect);
 			return;
 		}
 

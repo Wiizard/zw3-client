@@ -186,6 +186,8 @@
     <ClInclude Include="..\src\Components\Modules\Remix\Dxt.hpp" />
     <ClInclude Include="..\src\Components\Modules\Remix\Engine.hpp" />
     <ClInclude Include="..\src\Components\Modules\Remix\FixedFunction.hpp" />
+    <ClInclude Include="..\src\Components\Modules\Remix\MaterialGlow.hpp" />
+    <ClInclude Include="..\src\Components\Modules\Remix\GlowTextures.hpp" />
     <ClInclude Include="..\src\Components\Modules\Remix\EffectNames.hpp" />
     <ClInclude Include="..\src\Components\Modules\Remix\Fog.hpp" />
     <ClInclude Include="..\src\Components\Modules\Remix\Hook.hpp" />
@@ -611,6 +613,9 @@
     </ClCompile>
     <ClCompile Include="..\src\Components\Modules\Remix\FixedFunction.cpp">
       <ObjectFileName>$(IntDir)\RemixFixedFunction.obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="..\src\Components\Modules\Remix\GlowTextures.cpp">
+      <ObjectFileName>$(IntDir)\RemixGlowTextures.obj</ObjectFileName>
     </ClCompile>
     <ClCompile Include="..\src\Components\Modules\Remix\Fog.cpp">
       <ObjectFileName>$(IntDir)\RemixFog.obj</ObjectFileName>

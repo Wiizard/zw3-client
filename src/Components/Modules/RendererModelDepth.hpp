@@ -122,6 +122,8 @@ namespace Components::RendererModelDepth
 		target->Release();
 	}
 
+	inline constexpr DrawList draws[] = { Draw<0>, Draw<1>, Draw<2>, Draw<3> };
+
 	// Null when this frame has none
 	inline IDirect3DTexture9* Texture()
 	{
@@ -146,13 +148,27 @@ namespace Components::RendererModelDepth
 			return false;
 		}
 
-		constexpr DrawList draws[] = { Draw<0>, Draw<1>, Draw<2>, Draw<3> };
-
 		for (std::size_t n = 0; n < std::size(slots); ++n)
 		{
 			Utils::Hook::Set<DrawList>(slots[n].place, draws[n]);
 		}
 
 		return true;
+	}
+
+	// Path tracing draws these surfaces itself and takes the same places in the engine's list, but only while they hold
+	// the engine's own functions. It is known only once the device exists, long after this was installed.
+	inline void Remove()
+	{
+		for (std::size_t n = 0; n < std::size(slots); ++n)
+		{
+			if (Utils::Hook::Get<DrawList>(slots[n].place) == draws[n])
+			{
+				Utils::Hook::Set<std::uintptr_t>(slots[n].place, Utils::Hook::Rebase(slots[n].function));
+			}
+		}
+
+		hook.Uninstall();
+		Release();
 	}
 }

@@ -20,6 +20,7 @@
 #include "Culling.hpp"
 #include "DebugDraw.hpp"
 #include "Fog.hpp"
+#include "GlowTextures.hpp"
 #include "Sky.hpp"
 #include "Look.hpp"
 #include "Settings.hpp"
@@ -588,6 +589,26 @@ namespace Components::Remix
 		const auto material = ReadAt<std::uintptr_t>(state + Iw4::stateMaterial);
 		const bool isOutdoorMasked = IsOutdoorMaskedMaterial(material);
 		const ProfileScope scope(ProfileSection::ParticleClouds);
+
+		struct CloudDraw
+		{
+			void* context;
+			void** iterator;
+			void* start;
+		};
+
+		CloudDraw cloudDraw{ context, iterator, iterator[0] };
+		const auto drawCloud = [](void* arguments)
+		{
+			const CloudDraw& run = *static_cast<CloudDraw*>(arguments);
+			run.iterator[0] = run.start;
+			originalParticleCloudTess(run.context, run.iterator);
+		};
+
+		if (TryDrawEffectGlow(sceneDevice, material, &colour, drawCloud, &cloudDraw))
+		{
+			return;
+		}
 
 		if (TryDrawWeatherCloud(sceneDevice, cloud, material, isOutdoorMasked))
 		{

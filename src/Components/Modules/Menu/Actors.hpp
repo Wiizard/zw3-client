@@ -19,6 +19,8 @@ namespace Components::Menu
 		// The fraction of the segment that is clear of the map's world
 		// geometry (1 when nothing is hit, 0 when it starts in solid).
 		static float Clearance(const std::array<float, 3>& from, const std::array<float, 3>& to);
+		// Put a point on the floor below it; false if there is none to stand on.
+		static bool Floor(std::array<float, 3>& point);
 		static void Prepare();
 		static void Reset();
 		static void DrawScene(const BackdropData::spawn& anchor, std::string_view map, float deltaSeconds);

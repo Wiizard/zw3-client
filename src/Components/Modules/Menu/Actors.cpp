@@ -1,5 +1,6 @@
 #include "STDInclude.hpp"
 #include "Actors.hpp"
+#include "Arcade.hpp"
 #include "../Dedicated.hpp"
 #include "../LobbyCombat.hpp"
 #include "../Logger.hpp"
@@ -21,7 +22,7 @@ namespace Components::Menu
 		constexpr std::size_t survivorCount = 4, zombieCount = 32;
 		constexpr float radians = std::numbers::pi_v<float> / 180.0f;
 		enum Clip : unsigned int { Idle, Fire, Death, Walk, RifleIdle, RifleFire, ShotgunFire, Run, Melee, Attack,
-			PosePistol, PoseLow, PoseReady, PoseShoulder, ClipCount };
+			PosePistol, PoseLow, PoseReady, PoseShoulder, RunForward, RunBack, RunLeft, RunRight, ClipCount };
 		constexpr const char* modelNames[] = {"zw3_richtofen_hd", "zw3_dempsey_hd", "zw3_nikolai_hd", "zw3_takeo_hd", "fsm_zombie_barechest"};
 		constexpr const char* weaponNames[] = {"wm_t5_1911", "t5_wm_commando", "t5_wm_ak74u", "t5_wm_beretta682"};
 		constexpr const char* playerClips[ClipCount] = {
@@ -30,7 +31,9 @@ namespace Components::Menu
 			// The line-up's poses, all standing idles in common_mp: a pistol
 			// held at the ready, a heavy weapon held low, a rifle at the
 			// ready, and a weapon rested on the shoulder.
-			"pb_stand_alert_pistol", "pb_stand_alert_mg", "pb_stand_alert", "pb_stand_alert_rpg"};
+			"pb_stand_alert_pistol", "pb_stand_alert_mg", "pb_stand_alert", "pb_stand_alert_rpg",
+			// Dead Ops Arcade: running one way while aiming another.
+			"pb_combatrun_forward_loop", "pb_combatrun_back_loop", "pb_combatrun_left_loop", "pb_combatrun_right_loop"};
 		constexpr const char* zombieClips[ClipCount] = {
 			"ai_zombie_walk_v1", nullptr, "fsm_zombie_death", "ai_zombie_walk_v1",
 			nullptr, nullptr, nullptr, "ai_zombie_run_v1", nullptr, "zw2_zombie_attack01",
@@ -49,6 +52,8 @@ namespace Components::Menu
 		unsigned int lineupRetryAt = 0, lineupRetries = 0;
 		constexpr unsigned int lineupRetryMs = 500, lineupMaxRetries = 20;
 		float lineupSpacing = 52.0f;
+		// The part of the arena the crew runs around in that the camera can show.
+		float arenaRoom = 1.0f;
 		std::optional<Vec> crewCenter;
 		// Kino's zombies: the Black Ops honor guard bodies with their separate
 		// heads, the pairing the old lobby actor was exported from. The
@@ -62,6 +67,16 @@ namespace Components::Menu
 		std::array<Game::XModel*, 4> weapons{};
 		std::array<Game::XModel*, std::size(zombieBodyNames)> zombieBodies{};
 		std::array<Game::XModel*, std::size(zombieHeadNames)> zombieHeads{};
+
+		// Dead Ops Arcade's treasure, which a zombie leaves behind in the fight
+		// (zw/utility/deadops.gsc uses the same models). Scenery of each client's
+		// own: it follows from the zombies' deaths, so the party's packets don't
+		// carry it.
+		constexpr const char* treasureNames[] = {"zombietron_gold_coin", "zombietron_ruby", "zombietron_silver_coin",
+			"zombietron_sapphire", "zombietron_gold_brick", "zombietron_diamond"};
+		constexpr std::size_t treasureCount = 24;
+		constexpr unsigned int treasureMs = 14000, treasureSinkMs = 900, firstTreasureEntity = 80;
+		std::array<Game::XModel*, std::size(treasureNames)> treasureModels{};
 
 		// Red eyes. The eye surfaces of the zombie heads draw a material whose
 		// colorTint constant the shader multiplies the eye texture by. The
@@ -201,6 +216,11 @@ namespace Components::Menu
 			unsigned int nextShot = 0, nextWeapon = 0, meleeImpact = 0, nextScan = 0;
 			int target = -1;
 			unsigned int burst = 0;
+			// Dead Ops Arcade: where it runs to, how fast right now, and until when it tries.
+			Vec goal{};
+			std::array<float, 2> velocity{};
+			bool running = false;
+			unsigned int nextGoal = 0, giveUp = 0, nextPlace = 0;
 		};
 		struct Zombie
 		{
@@ -210,12 +230,27 @@ namespace Components::Menu
 		};
 		struct Packet
 		{
-			unsigned int version = 4, time = 0;
+			unsigned int version = 5, time = 0;
 			std::string map;
 			std::array<State, survivorCount> survivors{};
 			std::array<State, zombieCount> zombies{};
 			NLOHMANN_DEFINE_TYPE_INTRUSIVE(Packet, version, time, map, survivors, zombies)
 		};
+		// One piece of treasure: a model without a skeleton to animate, made once
+		// for the scene and moved to where the next one is dropped.
+		struct Treasure
+		{
+			alignas(16) std::array<std::byte, sizeof(Game::DObj)> object{};
+			Game::cpose_t pose{};
+			bool created = false;
+			unsigned int droppedAt = 0; // 0 while it lies nowhere.
+			Vec origin{};
+			Game::DObj* Object() { return reinterpret_cast<Game::DObj*>(object.data()); }
+		};
+		std::array<Treasure, treasureCount> treasure;
+		std::size_t nextTreasure = 0;
+		std::array<bool, zombieCount> wasDead{};
+
 		std::array<NativeActor, survivorCount + zombieCount> entities;
 		std::array<Survivor, survivorCount> survivors;
 		std::array<Zombie, zombieCount> zombies;
@@ -374,10 +409,11 @@ namespace Components::Menu
 				auto& survivor = survivors[slot];
 				if (roster[slot] < 0) { survivor.state.visible = false; continue; }
 				const bool changed = !survivor.state.visible || survivor.state.model != roster[slot];
-				if (!changed) continue;
+				if (!changed || !Due(now, survivor.nextPlace)) continue;
 				survivor = {};
+				survivor.nextPlace = now + 500;
 				survivor.state.model = roster[slot];
-				survivor.state.weapon = static_cast<int>(slot % 4);
+				survivor.state.weapon = 1 + static_cast<int>(slot % 3);
 				survivor.state.yaw = standing.yaw;
 				survivor.nextWeapon = now + 20000 + static_cast<unsigned int>(slot) * 3000;
 				survivor.nextShot = now + 1500;
@@ -385,8 +421,10 @@ namespace Components::Menu
 				// assuming Kino's floor, stairs, or balcony coordinates.
 				for (int attempt = 0; attempt < 24; ++attempt)
 				{
-					const float side = (static_cast<float>(slot) - 1.5f) * 45.0f + static_cast<float>(attempt % 3 - 1) * 12.0f;
-					Vec candidate = Offset(-static_cast<float>(attempt / 3) * 20.0f, side);
+					// Around the middle, each on a side of its own first.
+					const float angle = (static_cast<float>(slot) * 90.0f + static_cast<float>(attempt) * 67.0f) * radians;
+					const float radius = 38.0f + static_cast<float>(attempt / 6) * 16.0f;
+					Vec candidate = Offset(std::cos(angle) * radius, std::sin(angle) * radius);
 					if (!Ground(candidate) || !Clear(standing.origin, candidate)) continue;
 					bool occupied = false;
 					for (std::size_t other = 0; other < slot; ++other)
@@ -549,6 +587,108 @@ namespace Components::Menu
 				Logger::Print("menu actors: all {} characters placed on {} after {} retries\n", count, currentMap, lineupRetries);
 		}
 
+		// A number to vary what the crew does, the same sequence every time.
+		float Chance()
+		{
+			static unsigned int value = 2463534242u;
+			value ^= value << 13;
+			value ^= value >> 17;
+			value ^= value << 5;
+			return static_cast<float>(value % 10000) / 10000.0f;
+		}
+
+		// Dead Ops Arcade: nobody stands still. Each of the crew runs from one
+		// place in the arena to the next, rather where the zombies are not, and
+		// bends its way around them and the others.
+		void RunAround(Survivor& survivor, unsigned int now, float dt)
+		{
+			constexpr float speed = 165.0f, arrived = 16.0f;
+			auto& state = survivor.state;
+			const float roam = BackdropData::arcade_roam * arenaRoom;
+
+			if (survivor.running && (Distance(state.origin, survivor.goal) < arrived || Due(now, survivor.giveUp)))
+			{
+				survivor.running = false;
+				survivor.nextGoal = now + static_cast<unsigned int>(Chance() * 450.0f);
+			}
+			if (!survivor.running && Due(now, survivor.nextGoal))
+			{
+				float best = -1;
+				for (int attempt = 0; attempt < 8; ++attempt)
+				{
+					const float angle = Chance() * 360.0f * radians;
+					const float radius = roam * std::sqrt(Chance());
+					Vec place{standing.origin[0] + std::cos(angle) * radius, standing.origin[1] + std::sin(angle) * radius, state.origin[2]};
+					const float way = Distance(state.origin, place);
+					if (way < 50) continue;
+					float room = 260;
+					for (const auto& zombie : zombies)
+						if (zombie.state.visible && !zombie.state.dead) room = std::min(room, Distance(place, zombie.state.origin));
+					for (const auto& other : survivors)
+						if (&other != &survivor && other.state.visible)
+							room = std::min({room, 2 * Distance(place, other.state.origin), other.running ? 2 * Distance(place, other.goal) : 260.0f});
+					if (room <= best) continue;
+					if (!Ground(place) || std::abs(place[2] - state.origin[2]) > 40 || !Clear(state.origin, place)) continue;
+					best = room;
+					survivor.goal = place;
+				}
+				if (best >= 0)
+				{
+					survivor.running = true;
+					survivor.giveUp = now + 400 + static_cast<unsigned int>(Distance(state.origin, survivor.goal) / speed * 1500.0f);
+				}
+				else survivor.nextGoal = now + 300;
+			}
+
+			std::array<float, 2> wanted{};
+			if (survivor.running && state.action != Melee)
+			{
+				const float way = std::max(1.0f, Distance(state.origin, survivor.goal));
+				for (std::size_t axis = 0; axis < 2; ++axis) wanted[axis] = (survivor.goal[axis] - state.origin[axis]) / way;
+				const auto avoid = [&](const Vec& other, float reach)
+				{
+					const float away = std::max(1.0f, Distance(state.origin, other));
+					if (away >= reach) return;
+					for (std::size_t axis = 0; axis < 2; ++axis) wanted[axis] += (state.origin[axis] - other[axis]) / away * (1.0f - away / reach) * 1.6f;
+				};
+				for (const auto& zombie : zombies) if (zombie.state.visible && !zombie.state.dead) avoid(zombie.state.origin, 75);
+				for (const auto& other : survivors) if (&other != &survivor && other.state.visible) avoid(other.state.origin, 50);
+				const float length = std::hypot(wanted[0], wanted[1]);
+				for (float& value : wanted) value = length > 0.05f ? value / length * speed : 0;
+			}
+			for (std::size_t axis = 0; axis < 2; ++axis)
+				survivor.velocity[axis] += (wanted[axis] - survivor.velocity[axis]) * (1.0f - std::exp(-9.0f * dt));
+
+			const float pace = std::hypot(survivor.velocity[0], survivor.velocity[1]);
+			if (pace < 8) return;
+			for (float deflection : {0.0f, 45.0f, -45.0f, 85.0f, -85.0f})
+			{
+				const float angle = std::atan2(survivor.velocity[1], survivor.velocity[0]) + deflection * radians;
+				Vec next = state.origin;
+				next[0] += std::cos(angle) * pace * dt;
+				next[1] += std::sin(angle) * pace * dt;
+				if (!Ground(next) || std::abs(next[2] - state.origin[2]) > 18 || !Clear(state.origin, next)) continue;
+				state.origin = next;
+				return;
+			}
+			// Walled in: somewhere else.
+			survivor.velocity = {};
+			survivor.running = false;
+			survivor.nextGoal = now + 100;
+		}
+
+		// The legs for where it runs against where it aims. Without the run
+		// loaded, the walk.
+		unsigned int Legs(const Survivor& survivor)
+		{
+			if (std::hypot(survivor.velocity[0], survivor.velocity[1]) < 45) return RifleIdle;
+			const float turn = std::remainder(std::atan2(survivor.velocity[1], survivor.velocity[0]) / radians - survivor.state.yaw, 360.0f);
+			const unsigned int legs = std::abs(turn) <= 50 ? RunForward : std::abs(turn) >= 130 ? RunBack : turn > 0 ? RunLeft : RunRight;
+			for (unsigned int clip : {legs, static_cast<unsigned int>(RunForward), static_cast<unsigned int>(Walk)})
+				if (clips[0][clip]) return clip;
+			return RifleIdle;
+		}
+
 		void Simulate(unsigned int now, float dt)
 		{
 			if (lineup)
@@ -560,7 +700,10 @@ namespace Components::Menu
 			UpdateRoster(now);
 			const int count = static_cast<int>(std::ranges::count_if(survivors, [](const Survivor& s) { return s.state.visible; }));
 			if (!count) return;
-			const auto population = LobbyCombat::Population(count);
+			// Dead Ops Arcade's pace: more of them, faster, from further out.
+			const auto population = 16u + 3u * static_cast<unsigned int>(count);
+			const auto spawnInterval = 1300u - 190u * static_cast<unsigned int>(count);
+			const auto fireCooldown = 1300u + 250u * static_cast<unsigned int>(count);
 			for (auto& zombie : zombies)
 			{
 				if (zombie.state.dead && Due(now, zombie.respawn)) zombie.state.visible = false;
@@ -568,19 +711,21 @@ namespace Components::Menu
 			const auto active = std::ranges::count_if(zombies, [](const Zombie& z) { return z.state.visible; });
 			if (active < population && Due(now, nextSpawn))
 			{
-				nextSpawn = now + LobbyCombat::SpawnInterval(count);
+				nextSpawn = now + spawnInterval;
 				for (auto& zombie : zombies)
 				{
 					if (zombie.state.visible) continue;
 					for (unsigned int attempt = 0; attempt < 32; ++attempt)
 					{
 						const float angle = static_cast<float>((spawnSequence * 137 + attempt * 47) % 360) * radians;
-						const float distance = 180.0f + static_cast<float>(attempt % 4) * 35.0f;
+						const float distance = 330.0f - static_cast<float>(attempt % 6) * 38.0f;
 						Vec candidate = Offset(std::cos(angle) * distance, std::sin(angle) * distance);
 						if (!Ground(candidate)) continue;
 						bool reachable = false;
 						for (const auto& survivor : survivors)
-							if (survivor.state.visible && Clear(candidate, survivor.home)) reachable = true;
+							if (survivor.state.visible && Clear(candidate, survivor.state.origin)) reachable = true;
+						for (const auto& survivor : survivors)
+							if (survivor.state.visible && Distance(candidate, survivor.state.origin) < 90) reachable = false;
 						if (!reachable) continue;
 						zombie = {};
 						zombie.state.model = 4;
@@ -594,7 +739,7 @@ namespace Components::Menu
 						for (const auto& survivor : survivors)
 							if (survivor.state.visible)
 							{
-								zombie.state.yaw = std::atan2(survivor.home[1] - candidate[1], survivor.home[0] - candidate[0]) / radians;
+								zombie.state.yaw = std::atan2(survivor.state.origin[1] - candidate[1], survivor.state.origin[0] - candidate[0]) / radians;
 								break;
 							}
 						break;
@@ -665,10 +810,10 @@ namespace Components::Menu
 				if (!state.visible) continue;
 				if (Due(now, survivor.nextWeapon))
 				{
-					state.weapon = (state.weapon + 1) % 4;
+					state.weapon = 1 + state.weapon % 3;
 					survivor.nextWeapon = now + 25000;
 				}
-				state.base = state.weapon == 0 ? Idle : RifleIdle;
+				RunAround(survivor, now, dt);
 				// Pick a target a few times a second rather than every frame,
 				// nearest first, tracing only until one is in sight: this was
 				// a line-of-sight trace per survivor per zombie per frame, the
@@ -702,7 +847,9 @@ namespace Components::Menu
 					const auto& goal = zombies[target].state.origin;
 					state.yaw = Turn(state.yaw, std::atan2(goal[1] - state.origin[1], goal[0] - state.origin[0]) / radians, dt * 5);
 				}
-				else state.yaw = Turn(state.yaw, standing.yaw, dt * 2);
+				else if (survivor.running) state.yaw = Turn(state.yaw, std::atan2(survivor.velocity[1], survivor.velocity[0]) / radians, dt * 5);
+				// After the aim: the legs go by where it runs, seen from there.
+				state.base = Legs(survivor);
 				if (survivor.meleeImpact && Due(now, survivor.meleeImpact))
 				{
 					for (auto& zombie : zombies)
@@ -726,7 +873,7 @@ namespace Components::Menu
 					if (--survivor.burst == 0)
 					{
 						Kill(zombies[target], now);
-						survivor.nextShot = now + LobbyCombat::FireCooldown(count);
+						survivor.nextShot = now + fireCooldown;
 					}
 					else survivor.nextShot = now + (state.weapon == 0 ? 160 : 115);
 				}
@@ -792,6 +939,63 @@ namespace Components::Menu
 			published = std::move(compressed);
 		}
 
+		void ReleaseTreasure()
+		{
+			for (auto& piece : treasure)
+			{
+				if (piece.created) DObjFree(piece.Object());
+				piece.created = false;
+				piece.droppedAt = 0;
+			}
+			nextTreasure = 0;
+			wasDead = {};
+		}
+
+		// Drop something where a zombie has just been shot, and draw what lies
+		// around, turning and bobbing as in the game, until it sinks away.
+		template <std::size_t N>
+		void DrawTreasure(const std::array<State, N>& states)
+		{
+			const unsigned int now = Now();
+			for (std::size_t i = 0; i < zombieCount; ++i)
+			{
+				const auto& state = states[survivorCount + i];
+				const bool dead = state.visible && state.dead && state.action == Death;
+				if (dead && !wasDead[i])
+				{
+					const std::size_t slot = nextTreasure++ % treasureCount;
+					auto& piece = treasure[slot];
+					if (!piece.created)
+						if (auto* model = treasureModels[slot % treasureModels.size()]; model && model->numLods)
+						{
+							DObjModel_s entry[1]{{model, 0, false, {}}};
+							piece.object = {};
+							DObjCreate(entry, 1, nullptr, reinterpret_cast<char*>(piece.object.data()), firstTreasureEntity + static_cast<unsigned int>(slot));
+							piece.created = true;
+						}
+					piece.origin = state.origin;
+					piece.droppedAt = now ? now : 1;
+				}
+				wasDead[i] = dead;
+			}
+			for (std::size_t slot = 0; slot < treasureCount; ++slot)
+			{
+				auto& piece = treasure[slot];
+				if (!piece.created || !piece.droppedAt) continue;
+				const unsigned int age = now - piece.droppedAt;
+				if (age >= treasureMs) { piece.droppedAt = 0; continue; }
+				const float up = Smooth(static_cast<float>(age) / 350.0f);
+				const float gone = age > treasureMs - treasureSinkMs ? Smooth(static_cast<float>(age - (treasureMs - treasureSinkMs)) / treasureSinkMs) : 0.0f;
+				piece.pose = {};
+				std::ranges::copy(piece.origin, piece.pose.origin);
+				piece.pose.origin[2] += 18.0f * up + 3.0f * std::sin(static_cast<float>(age) * 0.004f) - 40.0f * gone;
+				piece.pose.angles[1] = std::fmod(static_cast<float>(age) * 0.12f + static_cast<float>(slot) * 47.0f, 360.0f);
+				Vec light = piece.origin;
+				light[2] += 35;
+				R_AddDObjToScene(piece.Object(), &piece.pose, firstTreasureEntity + static_cast<unsigned int>(slot), 0, light.data(), 0);
+			}
+		}
+
 		void Draw(NativeActor& actor, const State& state, unsigned int entity, unsigned int now, float dt)
 		{
 			const auto& parts = clips[state.model == 4];
@@ -834,6 +1038,11 @@ namespace Components::Menu
 
 	void Actors::SetLineup(bool enabled, float room)
 	{
+		if (!enabled)
+		{
+			arenaRoom = std::clamp(room, 0.45f, 1.0f);
+			room = 1.0f;
+		}
 		const float spacing = 52.0f * std::clamp(room, 0.65f, 1.0f);
 		if (lineup == enabled && spacing == lineupSpacing) return;
 		lineup = enabled;
@@ -858,6 +1067,11 @@ namespace Components::Menu
 		return std::clamp(hit.fraction, 0.0f, 1.0f);
 	}
 
+	bool Actors::Floor(std::array<float, 3>& point)
+	{
+		return Ground(point);
+	}
+
 	void Actors::Prepare()
 	{
 		if (prepared || !Game::Sys_IsDatabaseReady2()) return;
@@ -870,6 +1084,7 @@ namespace Components::Menu
 		for (std::size_t i = 0; i < weapons.size(); ++i) weapons[i] = static_cast<Game::XModel*>(loaded(Game::ASSET_TYPE_XMODEL, weaponNames[i]));
 		for (std::size_t i = 0; i < zombieBodies.size(); ++i) zombieBodies[i] = static_cast<Game::XModel*>(loaded(Game::ASSET_TYPE_XMODEL, zombieBodyNames[i]));
 		for (std::size_t i = 0; i < zombieHeads.size(); ++i) zombieHeads[i] = static_cast<Game::XModel*>(loaded(Game::ASSET_TYPE_XMODEL, zombieHeadNames[i]));
+		for (std::size_t i = 0; i < treasureModels.size(); ++i) treasureModels[i] = static_cast<Game::XModel*>(loaded(Game::ASSET_TYPE_XMODEL, treasureNames[i]));
 		const bool honorGuard = std::ranges::any_of(zombieBodies, [](const auto* m) { return m && m->numLods; })
 			&& std::ranges::any_of(zombieHeads, [](const auto* m) { return m && m->numLods; });
 		for (std::size_t kind = 0; kind < clips.size(); ++kind)
@@ -892,8 +1107,10 @@ namespace Components::Menu
 
 	void Actors::Reset()
 	{
-		if (std::ranges::any_of(entities, [](const NativeActor& actor) { return actor.created; })) R_SyncRenderThread();
+		if (std::ranges::any_of(entities, [](const NativeActor& actor) { return actor.created; })
+			|| std::ranges::any_of(treasure, &Treasure::created)) R_SyncRenderThread();
 		for (auto& actor : entities) actor.Release();
+		ReleaseTreasure();
 		RestoreEyes();
 		lineupCount = -1;
 		lineupPlaced = 0;
@@ -983,6 +1200,7 @@ namespace Components::Menu
 				Draw(entities[i], states[i], static_cast<unsigned int>(i) + 32, now, dt);
 				ready = true;
 			}
+		if (!lineup) DrawTreasure(states);
 	}
 
 	std::string Actors::GetSceneSnapshot()
@@ -999,7 +1217,7 @@ namespace Components::Menu
 		try
 		{
 			auto packet = nlohmann::json::from_msgpack(unpacked.data(), unpacked.data() + length).get<Packet>();
-			if (packet.version != 4 || !BackdropData::find_stage(packet.map)
+			if (packet.version != 5 || !BackdropData::find_stage(packet.map)
 				|| !std::ranges::all_of(packet.survivors, Valid) || !std::ranges::all_of(packet.zombies, Valid)) return;
 			std::lock_guard lock(snapshotMutex);
 			if (remote && remote->map == packet.map && !Due(packet.time, remote->time)) return;

@@ -507,12 +507,39 @@ namespace Components
 		"zwnet_qpf_slot_3_status", "zwnet_qpf_slot_4_status", "zwnet_qpf_slot_5_status"
 	};
 
+	// Find Match and the Dead Ops Arcade page are one menu over one catalog. Each
+	// shows only its own playlists, so neither can put a party in the other's queue.
+	constexpr std::string_view arcadeModeName = "DEAD OPS ARCADE";
+	static std::atomic_bool isArcadeSelection = false;
+
+	static bool IsArcadePlaylist(const ClientPlaylist& entry)
+	{
+		return entry.zombieMode == arcadeModeName;
+	}
+
+	static bool IsPlaylistOnPage(const ClientPlaylist& entry)
+	{
+		return IsArcadePlaylist(entry) == isArcadeSelection;
+	}
+
+	// Catalog positions of the playlists on the open page, in catalog order.
+	static std::vector<std::size_t> PagePlaylistIndicesLocked()
+	{
+		std::vector<std::size_t> indices;
+		for (std::size_t index = 0; index < playlistCatalog.entries.size(); ++index)
+		{
+			if (IsPlaylistOnPage(playlistCatalog.entries[index])) indices.push_back(index);
+		}
+		return indices;
+	}
+
 	static std::vector<std::size_t> QuickPlayFilterIndicesLocked()
 	{
 		std::vector<std::size_t> indices;
 		for (std::size_t index = 0; index < playlistCatalog.entries.size(); ++index)
 		{
-			if (playlistCatalog.entries[index].audience == "PUBLIC") indices.push_back(index);
+			const auto& entry = playlistCatalog.entries[index];
+			if (entry.audience == "PUBLIC" && !IsArcadePlaylist(entry)) indices.push_back(index);
 		}
 		return indices;
 	}
@@ -727,6 +754,15 @@ namespace Components
 		// Retain feedback for already-shipped private menus using the legacy
 		// console action; both menus execute the same activation path.
 		Dvar::Var("zwnet_quickplay_error").Set(error);
+	}
+
+	static void SelectPlaylistPage(const bool isArcade)
+	{
+		{
+			std::lock_guard _(playlistCatalog.mutex);
+			if (isArcadeSelection.exchange(isArcade) != isArcade) playlistCatalog.page = 0;
+		}
+		Dvar::Var("zwnet_catalog_arcade").Set(isArcade);
 	}
 
 	static bool CanActivatePlaylistSelection()
@@ -1234,6 +1270,8 @@ namespace Components
 		}
 	}
 
+	// False only for malformed settings. A mode this client does not know leaves
+	// `mode` empty, so the caller can skip that playlist and keep the others.
 	static bool TryParseZombieSettings(const nlohmann::json& row, std::string& mode, std::string& summary)
 	{
 		std::string zombieMode = "NORMAL";
@@ -1268,9 +1306,19 @@ namespace Components
 			hasOmnimovement = settings.at("omnimovement").get<bool>();
 		}
 
+		if (zombieMode == "DEAD_OPS_ARCADE")
+		{
+			// The mode has rules of its own and ignores the options below.
+			mode = arcadeModeName;
+			summary = arcadeModeName;
+			return true;
+		}
+
 		if (zombieMode != "NORMAL" && zombieMode != "CLASSIC" && zombieMode != "HARDCORE")
 		{
-			return false;
+			mode.clear();
+			summary.clear();
+			return true;
 		}
 
 		mode = zombieMode;
@@ -1426,6 +1474,13 @@ namespace Components
 			if (!TryParseZombieSettings(row, entry.zombieMode, entry.zombieSettingsSummary))
 			{
 				return false;
+			}
+
+			if (entry.zombieMode.empty())
+			{
+				// A newer game mode must not take every other playlist down with it.
+				Logger::Print("ZWNET playlist {} skipped: its game mode needs a newer client\n", SafePlaylistText(entry.id, 96));
+				continue;
 			}
 
 			const bool isValidEntry = !entry.id.empty() && entry.id.size() <= 96 && !entry.name.empty()
@@ -3356,14 +3411,15 @@ namespace Components
 		{
 			std::lock_guard _(playlistCatalog.mutex);
 
-			const auto index = playlistCatalog.page * playlistPageSize + slot;
+			const auto indices = PagePlaylistIndicesLocked();
+			const auto position = playlistCatalog.page * playlistPageSize + slot;
 
-			if (!playlistCatalog.isLoaded || index >= playlistCatalog.entries.size())
+			if (!playlistCatalog.isLoaded || position >= indices.size())
 			{
 				return;
 			}
 
-			playlistCatalog.selectedId = playlistCatalog.entries[index].id;
+			playlistCatalog.selectedId = playlistCatalog.entries[indices[position]].id;
 		}
 
 		SetPlaylistActionError("");
@@ -3381,14 +3437,15 @@ namespace Components
 		std::int64_t playlistRevision = 0;
 		{
 			std::lock_guard _(playlistCatalog.mutex);
-			const auto index = playlistCatalog.page * playlistPageSize + slot;
-			if (!playlistCatalog.isLoaded || playlistCatalog.isStale || index >= playlistCatalog.entries.size())
+			const auto indices = PagePlaylistIndicesLocked();
+			const auto position = playlistCatalog.page * playlistPageSize + slot;
+			if (!playlistCatalog.isLoaded || playlistCatalog.isStale || position >= indices.size())
 			{
 				SetPlaylistActionError("The playlist list is not ready. Refresh and try again.");
 				return;
 			}
-			playlistId = playlistCatalog.entries[index].id;
-			playlistRevision = playlistCatalog.entries[index].revision;
+			playlistId = playlistCatalog.entries[indices[position]].id;
+			playlistRevision = playlistCatalog.entries[indices[position]].revision;
 		}
 		ActivatePlaylist(playlistId, playlistRevision, false);
 	}
@@ -3418,7 +3475,9 @@ namespace Components
 					return std::ranges::find(entry.verifiedContent, contentId) != entry.verifiedContent.end();
 				});
 				const auto population = entry.playerPopulation.Current(now);
-				candidates.push_back({ entry.id, entry.audience, entry.availability, entry.maxPlayers, hasVerifiedContent, !quickPlayExcluded.contains(entry.id),
+				// The arcade page has no filter: its Quick Play takes any arcade playlist.
+				const bool isIncluded = IsPlaylistOnPage(entry) && (isArcadeSelection || !quickPlayExcluded.contains(entry.id));
+				candidates.push_back({ entry.id, entry.audience, entry.availability, entry.maxPlayers, hasVerifiedContent, isIncluded,
 					population ? static_cast<int>(std::min<std::uint64_t>(*population, 1'000'000)) : -1 });
 			}
 			const auto selected = Utils::SelectQuickPlayPlaylist(candidates, playlistCatalog.isLoaded, playlistCatalog.isStale,
@@ -3432,7 +3491,9 @@ namespace Components
 					Logger::Print("ZWNET playlist {}: audience {}, availability {}, capacity {}, content verified {}\n",
 						candidate.id, candidate.audience, candidate.availability, candidate.maxPlayers, candidate.hasVerifiedContent);
 				}
-				SetPlaylistActionError("No compatible public playlist for your party. Refresh or choose a playlist.");
+				SetPlaylistActionError(isArcadeSelection && PagePlaylistIndicesLocked().empty()
+					? "Dead Ops Arcade matchmaking is coming soon."
+					: "No compatible public playlist for your party. Refresh or choose a playlist.");
 				return;
 			}
 			playlistId = playlistCatalog.entries[*selected].id;
@@ -3583,7 +3644,7 @@ namespace Components
 		{
 			std::lock_guard _(playlistCatalog.mutex);
 
-			const auto pageCount = std::max<std::size_t>(1, (playlistCatalog.entries.size() + playlistPageSize - 1) / playlistPageSize);
+			const auto pageCount = std::max<std::size_t>(1, (PagePlaylistIndicesLocked().size() + playlistPageSize - 1) / playlistPageSize);
 
 			if (direction < 0 && playlistCatalog.page > 0)
 			{
@@ -6257,7 +6318,13 @@ namespace Components
 	{
 		const auto digest = Utils::PlaylistImageDigest(path);
 		if (!digest) return {};
-		const auto name = "zwnet_playlist_" + *digest;
+		// Engine names stop at 63 characters: the image is named after a part of
+		// the digest that is still unique, the download is checked against all of it.
+		const auto materialName = [](const std::string& imageDigest)
+		{
+			return "zwnet_playlist_" + imageDigest.substr(0, 32);
+		};
+		const auto name = materialName(*digest);
 
 		// Accessed on MAIN only, like the menu dvars and runtime materials. Keep
 		// downloads off the render thread and bound decoded texture storage.
@@ -6275,7 +6342,7 @@ namespace Components
 				if (!it->second.pending && (oldest == images.end() || it->second.lastUsed < oldest->second.lastUsed)) oldest = it;
 			if (oldest == images.end()) return {};
 			const auto oldDigest = Utils::PlaylistImageDigest(oldest->first);
-			if (auto* material = Materials::GetRuntimeMaterial("zwnet_playlist_" + *oldDigest)) Materials::Delete(material, true);
+			if (auto* material = Materials::GetRuntimeMaterial(materialName(*oldDigest))) Materials::Delete(material, true);
 			images.erase(oldest);
 		}
 		auto& image = images[path];
@@ -6301,6 +6368,12 @@ namespace Components
 			}
 			if (shouldFetch) try
 			{
+				// The session's token, as for every other request to this backend.
+				Utils::WebIO::Params headers = { { "Accept", "image/png" }, { "Content-Type", "application/json" } };
+				{
+					std::lock_guard _(stateMutex);
+					if (!accessToken.empty()) headers["Authorization"] = "Bearer " + accessToken;
+				}
 				Utils::WebIO request("ZW3 playlist image", std::string(apiBase) + path);
 				request.SetTimeout(3500);
 				request.SetProgressCallback([&request](const std::size_t received, const std::size_t total)
@@ -6308,13 +6381,21 @@ namespace Components
 					if (received > 2 * 1024 * 1024 || total > 2 * 1024 * 1024) request.CancelDownload();
 				});
 				bool success = false;
-				bytes = request.Get(&success);
-				if (!success || !Utils::IsBoundedPlaylistPng(bytes)
-					|| EncodeLowerHex(Utils::Cryptography::SHA256::Compute(bytes)) != digest) bytes.clear();
+				bytes = request.Get(headers, &success);
+				const char* problem = nullptr;
+				if (!success) problem = "the download failed";
+				else if (!Utils::IsBoundedPlaylistPng(bytes)) problem = "it is not a PNG of at most 2 MiB and 1048576 pixels";
+				else if (EncodeLowerHex(Utils::Cryptography::SHA256::Compute(bytes)) != digest) problem = "its content does not match its name";
+				if (problem)
+				{
+					Logger::Print("ZWNET playlist image {} not shown: {}\n", digest, problem);
+					bytes.clear();
+				}
 			}
 			catch (const std::exception&)
 			{
 				// Optional artwork must never turn a working playlist into an error.
+				Logger::Print("ZWNET playlist image {} not shown: the download failed\n", digest);
 				bytes.clear();
 			}
 			Scheduler::Once([path, name, generation, shouldFetch, bytes = std::move(bytes)]
@@ -6338,6 +6419,7 @@ namespace Components
 					}
 				}
 				if (Materials::CreateNewsMaterialFromImageBytes(name, bytes)) PublishPlaylistCatalog();
+				else Logger::Print("ZWNET playlist image {} not shown: it could not be decoded\n", name);
 			}, Scheduler::Pipeline::MAIN);
 		});
 		return {};
@@ -6384,7 +6466,13 @@ namespace Components
 			});
 		};
 
-		if (findEntry(playlistCatalog.selectedId) == playlistCatalog.entries.end())
+		// The details card only ever shows a playlist of the open page.
+		const auto isOnPage = [](const auto& entry)
+		{
+			return entry != playlistCatalog.entries.end() && IsPlaylistOnPage(*entry);
+		};
+
+		if (!isOnPage(findEntry(playlistCatalog.selectedId)))
 		{
 			playlistCatalog.selectedId.clear();
 
@@ -6392,7 +6480,7 @@ namespace Components
 			{
 				const auto partySelected = findEntry(playlistCatalog.partySelectedId);
 
-				if (partySelected != playlistCatalog.entries.end())
+				if (isOnPage(partySelected))
 				{
 					playlistCatalog.selectedId = partySelected->id;
 				}
@@ -6402,7 +6490,7 @@ namespace Components
 			{
 				const auto first = std::ranges::find_if(playlistCatalog.entries, [](const ClientPlaylist& entry)
 				{
-					return entry.availability == "AVAILABLE";
+					return entry.availability == "AVAILABLE" && IsPlaylistOnPage(entry);
 				});
 
 				if (first != playlistCatalog.entries.end())
@@ -6427,7 +6515,8 @@ namespace Components
 				|| (active->id == playlistCatalog.partySelectedId && active->revision == playlistCatalog.partySelectedRevision);
 		}
 
-		const auto pageCount = std::max<std::size_t>(1, (playlistCatalog.entries.size() + playlistPageSize - 1) / playlistPageSize);
+		const auto pageIndices = PagePlaylistIndicesLocked();
+		const auto pageCount = std::max<std::size_t>(1, (pageIndices.size() + playlistPageSize - 1) / playlistPageSize);
 
 		if (playlistCatalog.page >= pageCount)
 		{
@@ -6447,6 +6536,11 @@ namespace Components
 		else if (playlistCatalog.isStale)
 		{
 			catalogStatus = "STALE - SERVICE UNAVAILABLE";
+		}
+
+		else if (isArcadeSelection && pageIndices.empty())
+		{
+			catalogStatus = "COMING SOON";
 		}
 
 		Dvar::Var("zwnet_catalog_status").Set(catalogStatus);
@@ -6493,9 +6587,11 @@ namespace Components
 		}
 		else
 		{
-			Dvar::Var("zwnet_catalog_selected_name").Set("NO AVAILABLE PLAYLIST");
+			Dvar::Var("zwnet_catalog_selected_name").Set(catalogStatus == "COMING SOON" ? "COMING SOON" : "NO AVAILABLE PLAYLIST");
 			Dvar::Var("zwnet_catalog_selected_population").Set("PLAYLIST PLAYERS UNAVAILABLE");
-			Dvar::Var("zwnet_catalog_selected_description").Set("Select an available playlist to find a match.");
+			Dvar::Var("zwnet_catalog_selected_description").Set(catalogStatus == "COMING SOON"
+				? "Dead Ops Arcade matchmaking is not open yet. You can play it in a private match."
+				: "Select an available playlist to find a match.");
 			Dvar::Var("zwnet_catalog_selected_audience").Set("");
 			Dvar::Var("zwnet_catalog_selected_availability").Set("NO_SELECTION");
 
@@ -6527,9 +6623,9 @@ namespace Components
 
 		for (std::size_t slot = 0; slot < playlistPageSize; ++slot)
 		{
-			const auto index = playlistCatalog.page * playlistPageSize + slot;
+			const auto position = playlistCatalog.page * playlistPageSize + slot;
 
-			if (index >= playlistCatalog.entries.size())
+			if (position >= pageIndices.size())
 			{
 				Dvar::Var(playlistSlotVisibleDvars[slot]).Set(false);
 				Dvar::Var(playlistSlotNameDvars[slot]).Set("");
@@ -6543,7 +6639,7 @@ namespace Components
 				continue;
 			}
 
-			const auto& entry = playlistCatalog.entries[index];
+			const auto& entry = playlistCatalog.entries[pageIndices[position]];
 
 			Dvar::Var(playlistSlotVisibleDvars[slot]).Set(true);
 			Dvar::Var(playlistSlotNameDvars[slot]).Set(entry.name);
@@ -7160,6 +7256,7 @@ namespace Components
 		Dvar::Register("zwnet_quickplay_error", "", Game::DVAR_NONE, "Quick Play feedback for compatible private menus");
 		Dvar::Register("zwnet_catalog_busy", false, Game::DVAR_NONE, "Playlist activation is in flight");
 		Dvar::Register("zwnet_quickplay_excluded", "", Game::DVAR_ARCHIVE, "Playlist IDs unticked in the Quick Play filter");
+		Dvar::Register("zwnet_catalog_arcade", false, Game::DVAR_NONE, "Find Match shows the Dead Ops Arcade playlists");
 		Dvar::Register("zwnet_quickplay_details", true, Game::DVAR_NONE, "Find Match shows the Quick Play overview instead of playlist details");
 		Dvar::Register("zwnet_qpf_count_text", "", Game::DVAR_NONE, "Quick Play filter selection summary");
 		Dvar::Register("zwnet_catalog_selected_population", "PLAYLIST PLAYERS UNAVAILABLE", Game::DVAR_NONE, "Fresh authoritative player count in the focused playlist");
@@ -7531,17 +7628,28 @@ namespace Components
 			});
 		});
 
-		Command::Add("zwnet_quickplay", []
+		const auto openPlaylists = [](const bool isArcade)
 		{
 			CapturePartyPrivacy();
 
-			Scheduler::Once([]
+			Scheduler::Once([isArcade]
 			{
 				if (isActive && !isSearching && !isInGame)
 				{
+					SelectPlaylistPage(isArcade);
 					Command::Execute("openmenu popup_zwnet_playlists", false);
 				}
 			}, Scheduler::Pipeline::MAIN);
+		};
+
+		Command::Add("zwnet_quickplay", [openPlaylists]
+		{
+			openPlaylists(false);
+		});
+
+		Command::Add("zwnet_arcade", [openPlaylists]
+		{
+			openPlaylists(true);
 		});
 
 		Command::Add("zwnet_autoquickplay", []
@@ -7632,6 +7740,11 @@ namespace Components
 		UIScript::Add("ZWNetQuickPlay", [](const UIScript::Token&)
 		{
 			Command::Execute("zwnet_quickplay", false);
+		});
+
+		UIScript::Add("ZWNetArcade", [](const UIScript::Token&)
+		{
+			Command::Execute("zwnet_arcade", false);
 		});
 
 		UIScript::Add("ZWNET_BeginPlaylistSelection", [](const UIScript::Token&)

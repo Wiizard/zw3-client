@@ -21,6 +21,7 @@
 #include "ClipMapState.hpp"
 #include "Budget.hpp"
 #include "Camera.hpp"
+#include "Arcade.hpp"
 #include "Director.hpp"
 #include "Transition.hpp"
 #include "Selection.hpp"
@@ -482,6 +483,25 @@ namespace Components
         //
         string wanted_map;
         int wanted_since {0};
+
+        // Dead Ops Arcade (see Arcade.hpp): whether the menus want the scene
+        // as the mode shows it, what it was last planned for, whether it is
+        // shown that way, and the camera's distance and eased focus. The
+        // visit makes every load of the scene pick its arena anew.
+        //
+        bool arcade_wanted {false};
+        bool arcade_planned {false};
+        bool arcade {false};
+        arcade_shot arcade_shot_ {};
+        arcade_geometry arcade_drawn; // The rooms around it.
+        bool arcade_placed {false}; // Found a place; tried again until then.
+        int arcade_retry_at {0};
+        int arcade_retries {0};
+        float arcade_away {arcade_distance};
+        optional<vec3> arcade_focus;
+        uint64_t arcade_visit {0};
+        optional<bool> arcade_page; // The playlists page last open in the online lobby.
+        spawn spawned {};           // The map's own spawn, before a plan turned it.
 
         backdrop_transition transition;
         bool main_menu_transition {true}; // Only the main menu loads its background without an overlay.
@@ -1146,10 +1166,31 @@ namespace Components
         vote_map = installed_map (text ("zwnet_vote_winner_id"));
 
         const dvar_t* vote (Game::Dvar_FindVar ("zwnet_vote_active"));
+
+        // Online, the playlists page last open decides, so going back to the
+        // lobby from it doesn't swap the scene; for party members, who never
+        // open one, the party's playlist does.
+        //
+        const bool online (menu_open ("zwnet_matchmaking"));
+        if (!online)
+          s.arcade_page.reset ();
+        else if (menu_open ("popup_zwnet_playlists"))
+        {
+          const dvar_t* page (Game::Dvar_FindVar ("zwnet_catalog_arcade"));
+          s.arcade_page = page != nullptr && page->current.enabled;
+        }
+
+        // The lobby's mode is an enum: Normal, Classic, Hardcore, Dead Ops
+        // Arcade (see zombieModeNames in Party.cpp).
+        //
+        const dvar_t* mode (Game::Dvar_FindVar ("zombiemode"));
+
         return s.selector.choose ({
           menu_open ("menu_xboxlive_privatelobby") || menu_open ("zwnet_party_lobby"),
-          menu_open ("zwnet_matchmaking"), vote != nullptr && vote->current.enabled,
-          text ("ui_zwnet_state"), lobby_map, vote_map});
+          online, vote != nullptr && vote->current.enabled,
+          text ("ui_zwnet_state"), lobby_map, vote_map,
+          mode != nullptr && mode->type == Game::DVAR_TYPE_ENUM && mode->current.integer == 3,
+          s.arcade_page.value_or (text ("zwnet_vote_zombiemode") == "DEAD OPS ARCADE")});
       }
 
       // Return true if we are in the front end proper: the renderer and the
@@ -1853,12 +1894,177 @@ namespace Components
         return i->second.front ();
       }
 
+      // The floor all over a map, from the zombies' waypoints the mod has for
+      // it (scriptdata/wp_<map>, and _part2 and so on for the large ones).
+      //
+      std::unordered_map<int, arcade_waypoint>
+      map_waypoints (const string& name)
+      {
+        std::unordered_map<int, arcade_waypoint> places;
+
+        for (int part (1); part != 16; ++part)
+        {
+          FileSystem::File file ("scriptdata/wp_" + name + (part == 1 ? string () : "_part" + std::to_string (part)));
+          if (!file.Exists ())
+            break;
+          read_waypoints (file.GetBuffer (), places);
+        }
+
+        return places;
+      }
+
+      // What the map draws: walls, floors and ceilings, and the sky as such.
+      // Without what one sees through anyway: glass, decals, light, fences and
+      // leaves. Models aren't part of it, those the collision knows.
+      //
+      arcade_geometry
+      drawn_world ()
+      {
+        arcade_geometry drawn;
+        const GfxWorld* w (*rendererWorld);
+
+        if (w == nullptr || w->dpvs.surfaces == nullptr || w->draw.vd.vertices == nullptr || w->draw.indices == nullptr)
+          return drawn;
+
+        for (unsigned int i (0); i != w->dpvs.staticSurfaceCount; ++i)
+        {
+          const Game::GfxSurface& surface (w->dpvs.surfaces[i]);
+          const Game::Material* m (surface.material);
+          if (m == nullptr || m->techniqueSet == nullptr || m->techniqueSet->name == nullptr)
+            continue;
+
+          const string_view set (m->techniqueSet->name);
+          const bool sky (set.find ("sky") != string_view::npos);
+          if (!sky && ranges::any_of (array<string_view, 11> {"water", "shadowcaster", "distort", "multiply", "_add", "blend", "_b0", "_a0", "_t0", "decal", "effect"},
+                                      [&set] (string_view t) {return set.find (t) != string_view::npos;}))
+            continue;
+
+          const auto& tris (surface.tris);
+          if (tris.baseIndex < 0 || tris.firstVertex < 0 || tris.baseIndex + 3 * static_cast<int> (tris.triCount) > w->draw.indexCount)
+            continue;
+
+          for (int t (0); t != static_cast<int> (tris.triCount); ++t)
+          {
+            vec3 corner[3];
+            bool good (true);
+            for (int c (0); c != 3; ++c)
+            {
+              const unsigned int v (static_cast<unsigned int> (tris.firstVertex) + w->draw.indices[tris.baseIndex + 3 * t + c]);
+              if (v >= w->draw.vertexCount)
+              {
+                good = false;
+                break;
+              }
+              const float* xyz (w->draw.vd.vertices[v].xyz);
+              corner[c] = {xyz[0], xyz[1], xyz[2]};
+            }
+            if (good)
+              drawn.add (corner[0], corner[1], corner[2], sky);
+          }
+        }
+
+        drawn.build ();
+        return drawn;
+      }
+
+      // Dead Ops Arcade: choose where on the map the crew fights and how the
+      // camera hangs above it. The original's arenas are built for it. On other
+      // maps the spawn often is under a ceiling, so look all over the map (see
+      // plan_arcade_shot()).
+      //
+      void
+      plan_arcade ()
+      {
+        s.arcade_shot_ = {s.standing.origin, arcade_distance, arcade_pitch, 0.0f};
+        s.arcade_placed = true;
+        s.arcade_drawn = {};
+
+        if (s.map == arcade_map)
+          return;
+
+        // Without waypoints, what can be reached around the spawn.
+        //
+        vector<vec3> places {s.standing.origin};
+        const vector<vec3> arenas (arena_places (map_waypoints (s.map)));
+        places.insert (places.end (), arenas.begin (), arenas.end ());
+
+        if (arenas.size () < 8)
+          for (const float radius: {150.0f, 300.0f, 500.0f, 750.0f})
+            for (int i (0); i != 12; ++i)
+            {
+              const float a (static_cast<float> (i) * 0.523599f);
+              const vec3& o (s.standing.origin);
+              const vec3 to {o[0] + cos (a) * radius, o[1] + sin (a) * radius, o[2]};
+              const vec3 from (arcade_subject (o));
+
+              if (scene_clearance (from, arcade_subject (to)) > 0.99f)
+                places.push_back (to);
+            }
+
+        // Thinned out here, so that no more than are looked at are asked for
+        // their floor.
+        //
+        const size_t step (places.size () > 160 ? (places.size () + 159) / 160 : 1);
+        vector<vec3> standable;
+        for (size_t i (0); i < places.size (); i += step)
+          if (vec3 p (places[i]); Actors::Floor (p))
+            standable.push_back (p);
+
+        // The collision can take a few frames after a map's load to answer.
+        //
+        if (standable.empty ())
+        {
+          s.arcade_placed = false;
+          return;
+        }
+
+        // The floors they stand on tell which side of a triangle is drawn.
+        //
+        arcade_geometry drawn (drawn_world ());
+        int up (0), down (0);
+        for (const vec3& p: standable)
+        {
+          const auto floor (drawn.trace (arcade_subject (p), {p[0], p[1], p[2] - 30.0f}).seen);
+          up += floor == arcade_geometry::face::front;
+          down += floor == arcade_geometry::face::back;
+        }
+        drawn.flipped = down > up;
+
+        s.arcade_shot_ = plan_arcade_shot (standable,
+                                           [&drawn] (const vec3& a, const vec3& b) {return min (scene_clearance (a, b), drawn.trace (a, b).fraction);},
+                                           drawn);
+        s.standing = spawn {s.arcade_shot_.place, s.arcade_shot_.yaw};
+        s.arcade_drawn = drawn.around (s.standing.origin, 900.0f);
+
+        LogLine{} << format ("backdrop: looked at {} places of {} ({} with room for an arena, {} triangles drawn), {:.0f}% of the picture is inside the map",
+                             standable.size (), s.map, arenas.size (), drawn.size (),
+                             100.0f * arcade_inside (drawn, arcade_eye (arcade_subject (s.standing.origin), s.arcade_shot_.distance, s.arcade_shot_.pitch, s.arcade_shot_.yaw),
+                                                     s.arcade_shot_.pitch, s.arcade_shot_.yaw, s.arcade_shot_.distance));
+      }
+
       // Plan the map's cinematography. Needs the clip map, which finish()
       // has set up by the time it calls this.
       //
       void
       plan_scene ()
       {
+        s.standing = s.spawned;
+        s.arcade_focus.reset ();
+        s.arcade_planned = s.arcade_wanted;
+        s.arcade = s.arcade_wanted;
+
+        if (s.arcade)
+        {
+          plan_arcade ();
+          s.arcade_away = s.arcade_shot_.distance;
+          Actors::SetLineup (false, min (1.0f, s.arcade_away / 350.0f));
+          LogLine{} << format ("backdrop: Dead Ops Arcade on {} at ({:.0f}, {:.0f}, {:.0f}), camera {:.0f} away, {:.0f} down, facing {:.0f}{}",
+                               s.map, s.standing.origin[0], s.standing.origin[1], s.standing.origin[2],
+                               s.arcade_away, s.arcade_shot_.pitch, s.arcade_shot_.yaw,
+                               s.arcade_placed ? "" : ", no floor found yet");
+          return;
+        }
+
         // Every map gets the same treatment: the crew posing together,
         // filmed from the front (see BackdropData::lineup_script).
         //
@@ -1969,6 +2175,8 @@ namespace Components
           s.transition.hold (Sys_Milliseconds ());
         }
 
+        ++s.arcade_visit;
+        s.arcade_retries = 0;
         s.random_pick = sel.kind == selection_kind::random || s.chosen_for.starts_with ("random");
         const string held (exchange (s.held, {}));
 
@@ -2282,7 +2490,13 @@ namespace Components
         //
         try
         {
-          optional<spawn> sp (mod_spawn (s.map));
+          // On the original's map, one of the arenas.
+          //
+          optional<spawn> sp;
+          if (s.map == arcade_map)
+            sp = spawn {pick_arcade_arena (s.seed ^ s.arcade_visit).start, 0.0f};
+          else
+            sp = mod_spawn (s.map);
 
           // The mod's spawns are keyed by the lobby's name for a map, which
           // may not be its files' (see installed_map ()).
@@ -2306,7 +2520,7 @@ namespace Components
             return;
           }
 
-          s.standing = *sp;
+          s.standing = s.spawned = *sp;
         }
         catch (const invalid_argument& e)
         {
@@ -2478,9 +2692,51 @@ namespace Components
           if (const optional<array<float, 3>> c = Actors::CrewCenter ())
             s.scene.track (*c);
 
-          const view v (s.scene.at (seconds,
-                                    static_cast<float> (w) / static_cast<float> (h),
-                                    &clear));
+          const float shape (static_cast<float> (w) / static_cast<float> (h));
+
+          // From above, the camera follows the crew too, eased, but goes
+          // over at once when they are somewhere else altogether (the
+          // host's scene may be in another arena).
+          //
+          if (s.arcade)
+          {
+            vec3 goal (s.standing.origin);
+
+            // Halfway with them, so that they are seen to run around.
+            //
+            if (const optional<vec3> crew = Actors::CrewCenter ())
+            {
+              const bool here (hypot ((*crew)[0] - goal[0], (*crew)[1] - goal[1]) < 400.0f);
+              for (size_t i (0); i != 3; ++i)
+                goal[i] = here && i != 2 ? (goal[i] + (*crew)[i]) * 0.5f : (*crew)[i];
+            }
+
+            if (!s.arcade_focus ||
+                hypot (goal[0] - (*s.arcade_focus)[0], goal[1] - (*s.arcade_focus)[1]) > 400.0f)
+              s.arcade_focus = goal;
+            else
+              for (size_t i (0); i != 3; ++i)
+                (*s.arcade_focus)[i] += (goal[i] - (*s.arcade_focus)[i]) * (1.0f - exp (-2.0f * dt));
+
+            // Closer while something is in the way, and quicker to come in
+            // than to leave.
+            //
+            const vec3 subject (arcade_subject (*s.arcade_focus));
+            const float wanted (s.arcade_shot_.distance);
+            const vec3 eye (arcade_view (*s.arcade_focus, s.arcade_shot_, wanted, shape, seconds).origin);
+            const float free (min (scene_clearance (subject, eye), s.arcade_drawn.trace (subject, eye).fraction));
+            const float away (free > 0.99f ? wanted : max (min (wanted, arcade_nearest), wanted * free - 12.0f));
+            s.arcade_away += (away - s.arcade_away) * (1.0f - exp ((away < s.arcade_away ? -6.0f : -1.5f) * dt));
+
+            // Never through a wall or a ceiling, however quick it has to be.
+            //
+            if (free <= 0.99f)
+              s.arcade_away = min (s.arcade_away, max (30.0f, wanted * free - 5.0f));
+          }
+
+          const view v (s.arcade
+                        ? arcade_view (*s.arcade_focus, s.arcade_shot_, s.arcade_away, shape, seconds)
+                        : s.scene.at (seconds, shape, &clear));
 
           r.view.tanHalfFovX = v.fov.x;
           r.view.tanHalfFovY = v.fov.y;
@@ -2830,6 +3086,13 @@ namespace Components
           s.prefetched_map = sel.stage->map;
         }
 
+        // Before the map is up, too: it is planned for this once it is. While
+        // the old map is still on screen, keep its own look.
+        //
+        if (s.current != phase::ready || (sel.stage != nullptr && s.map == sel.stage->map))
+          s.arcade_wanted = sel.stage != nullptr && request.arcade && request.choice.stage != nullptr
+                            && string_view (sel.stage->map) == request.choice.stage->map;
+
         if (value != s.last_value)
         {
           LogLine{} << "backdrop: showing for '" << value << "'";
@@ -2952,6 +3215,25 @@ namespace Components
             // it back in from wherever the fade had got to.
             //
             if (s.transition.closing ()) s.transition.open (now);
+
+            // The same map, but in or out of Dead Ops Arcade: stand the crew
+            // up anew and let the scene come into focus again.
+            //
+            if (s.arcade_wanted != s.arcade_planned)
+            {
+              Actors::Reset ();
+              plan_scene ();
+              s.start_time = now;
+              s.arcade_retries = 0;
+              s.arcade_retry_at = now + 500;
+            }
+            else if (s.arcade && !s.arcade_placed && s.arcade_retries < 20 && now >= s.arcade_retry_at)
+            {
+              ++s.arcade_retries;
+              s.arcade_retry_at = now + 500;
+              Actors::Reset ();
+              plan_scene ();
+            }
 
             if (value != s.chosen_for)
             {

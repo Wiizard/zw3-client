@@ -5,6 +5,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -16,13 +17,15 @@ namespace Utils
 	struct Cryptography { struct SHA256 { static std::string Compute(const std::string&) { return responseDigest; } }; };
 	struct WebIO
 	{
+		using Params = std::map<std::string, std::string>;
 		std::string path;
 		WebIO(const std::string&, const std::string& url) : path(url.substr(std::string("https://backend.zw3.eu").size())) {}
 		void SetTimeout(int) {}
 		void SetProgressCallback(const std::function<void(std::size_t, std::size_t)>&) {}
 		void CancelDownload() {}
-		std::string Get(bool* success)
+		std::string Get(const Params& headers, bool* success)
 		{
+			assert(headers.at("Authorization") == "Bearer session");
 			++requests; if (httpThrows) throw std::runtime_error("isolated image failure"); *success = httpSuccess;
 			responseDigest = *Utils::PlaylistImageDigest(path);
 			std::string bytes(57, '\0'); bytes.replace(0, 8, "\x89PNG\r\n\x1a\n", 8); bytes.replace(12, 4, "IHDR"); bytes[19] = 1; bytes[23] = 1;
@@ -35,6 +38,9 @@ namespace Components
 	static bool isActive = true, isInGame = false, isPlaylistSelectorOpen = true;
 	static bool isSearching = false, isPlaylistSelectionStarting = false, isPlaylistSearchStarting = false;
 	static constexpr auto apiBase = "https://backend.zw3.eu";
+	static std::mutex stateMutex;
+	static std::string accessToken = "session";
+	struct Logger { template <typename... Args> static void Print(const char*, const Args&...) {} };
 	struct ClientPlaylist { std::string id, imageUrl; };
 	static struct { std::mutex mutex; int generation = 1; std::string selectedId; std::vector<ClientPlaylist> entries; } playlistCatalog;
 	static std::vector<std::function<void()>> worker, mainJobs;
@@ -84,12 +90,13 @@ int main()
 	Drain(mainJobs); assert(!ResolveImage(path('a')).empty()); assert(requests == 1);
 
 	ResolveImage(path('b')); Drain(worker); isPlaylistSelectorOpen = false; Drain(mainJobs);
-	assert(!Materials::GetRuntimeMaterial("zwnet_playlist_" + std::string(64, 'b')));
+	assert(!Materials::GetRuntimeMaterial("zwnet_playlist_" + std::string(32, 'b')));
+	assert(ResolveImage(path('a')).size() < 64);
 	isPlaylistSelectorOpen = true; ResolveImage(path('b')); assert(worker.size() == 1); Drain(worker); Drain(mainJobs);
 	assert(!ResolveImage(path('b')).empty());
 
 	ResolveImage(path('c')); Drain(worker); ++playlistCatalog.generation; Drain(mainJobs);
-	assert(!Materials::GetRuntimeMaterial("zwnet_playlist_" + std::string(64, 'c')));
+	assert(!Materials::GetRuntimeMaterial("zwnet_playlist_" + std::string(32, 'c')));
 	ResolveImage(path('c')); Drain(worker); Drain(mainJobs); assert(!ResolveImage(path('c')).empty());
 
 	httpSuccess = false; ResolveImage(path('d')); Drain(worker); Drain(mainJobs);

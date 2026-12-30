@@ -903,7 +903,9 @@ namespace Components
 		const auto bitmapWidth = bitmap.GetWidth();
 		const auto bitmapHeight = bitmap.GetHeight();
 
-		if (!bitmapWidth || !bitmapHeight || bitmapWidth > 1024 || bitmapHeight > 1024)
+		// The pixels a 1024x1024 picture has, in any shape: a playlist's 16:9 card is
+		// wider than 1024. The same bounds as Utils::IsBoundedPlaylistPng.
+		if (!bitmapWidth || !bitmapHeight || bitmapWidth > 2048 || bitmapHeight > 2048 || bitmapWidth * bitmapHeight > 1024 * 1024)
 		{
 			return false;
 		}

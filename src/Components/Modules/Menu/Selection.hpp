@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Stage.hpp"
+#include "Arcade.hpp"
 #include <algorithm>
 
 namespace Components::Menu::BackdropData
@@ -19,12 +20,17 @@ namespace Components::Menu::BackdropData
 		string_view matchmaking_state;
 		string_view private_map;
 		string_view match_map;
+		// Dead Ops Arcade: the private lobby's mode, and the page or playlist
+		// the online lobby is on.
+		bool private_arcade = false;
+		bool online_arcade = false;
 	};
 
 	struct backdrop_request
 	{
 		selection choice;
 		bool follows_lobby = false;
+		bool arcade = false; // Shown as Dead Ops Arcade, from above.
 	};
 
 	class backdrop_selector
@@ -48,11 +54,16 @@ namespace Components::Menu::BackdropData
 				if (std::ranges::find(picked_states, lobby.matchmaking_state) != picked_states.end())
 					selected = find_stage(lobby.match_map);
 			}
-			if (selected) return {{selection_kind::map, selected}, true};
+			// Before there is a map, the mode's own.
+			if (!selected && !lobby.private_lobby && lobby.matchmaking && lobby.online_arcade)
+				selected = find_stage(arcade_map);
+			if (selected)
+				return {{selection_kind::map, selected}, true, is_arcade_map(selected)
+					|| (lobby.private_lobby ? lobby.private_arcade : lobby.online_arcade)};
 			// Keep the last private selection throughout this session, even
 			// after its lobby closes or a match returns to the main menu.
-			if (!private_map_.empty()) return {{selection_kind::map, find_stage(private_map_)}, false};
-			if (!default_map_.empty()) return {{selection_kind::map, find_stage(default_map_)}, false};
+			if (!private_map_.empty()) return remembered(private_map_);
+			if (!default_map_.empty()) return remembered(default_map_);
 			return {{selection_kind::random}, false};
 		}
 
@@ -69,6 +80,14 @@ namespace Components::Menu::BackdropData
 		}
 
 	private:
+		static bool is_arcade_map(const stage* s) { return s && arcade_map == s->map; }
+
+		static backdrop_request remembered(const string& map)
+		{
+			const stage* s = find_stage(map);
+			return {{selection_kind::map, s}, false, is_arcade_map(s)};
+		}
+
 		string private_map_;
 		string default_map_;
 	};

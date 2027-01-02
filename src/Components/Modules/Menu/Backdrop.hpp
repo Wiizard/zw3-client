@@ -60,6 +60,10 @@ namespace Components::Menu
 		static bool IsEnabled();
 		static bool IsShown();
 		static bool IsStartupLoading();
+		// True on the main thread while it paints the front end's menus and
+		// the map behind them is still loading: nothing may wait for the
+		// database then, or the menus and the mouse stand still with it.
+		static bool PaintsWhileLoading();
 		// True while the front-end menus should wait for the first backdrop
 		// frame, so the main menu never appears before the scene behind it.
 		static bool HoldsMenus();

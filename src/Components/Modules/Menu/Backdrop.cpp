@@ -3166,13 +3166,39 @@ namespace Components
         if (s.transition.finished (now)) lift_curtain ();
       }
 
+      // Whether the main thread is painting the front end's screen.
+      //
+      bool painting (false);
+
+      // DB_FindXAssetHeader's question whether the database is done, asked
+      // about an asset that isn't loaded.
+      //
+      // It waits for the load in progress before it settles for a default,
+      // since the load may bring the asset. But the menus don't use anything
+      // of the map that is on its way behind them, and a single picture of
+      // theirs that isn't there, say of a map in the list, would hold the
+      // main thread and the mouse with it until the whole map is in, which
+      // takes a large one more than twenty seconds. So they get the default
+      // at once, and ask again with the next frame. An asset that does come
+      // in with the map replaces its default.
+      //
+      int
+      missing_asset_final ()
+      {
+        return Backdrop::PaintsWhileLoading () ? 1 : Sys_IsDatabaseReady2 ();
+      }
+
       void
       draw_screen_field (unsigned int local_client_num, int refresh_ui)
       {
+        const bool main_thread (Game::Sys_IsMainThread ());
+
         // screen_field starts the shared UI command list. menu_clear queues
         // the transport inside that list, before UI_RefreshViewport paints.
+        if (main_thread) painting = true;
         screen_field (local_client_num, refresh_ui);
-        if (!Game::Sys_IsMainThread ()) return;
+        if (!main_thread) return;
+        painting = false;
 
         show ();
         publish_shown_map ();
@@ -3788,6 +3814,12 @@ namespace Components
 
     bool Backdrop::IsShown () { return hooksInstalled && s.shown; }
 
+    bool Backdrop::PaintsWhileLoading ()
+    {
+      return hooksInstalled && Game::Sys_IsMainThread () && painting &&
+             s.current == phase::loading && front_end ();
+    }
+
     bool Backdrop::IsStartupLoading ()
     {
       return hooksInstalled && !s.startup_presented && front_end () && IsEnabled () && !quitting ();
@@ -4054,6 +4086,7 @@ namespace Components
         {0x140112036, 0x14012eb40, reinterpret_cast<void*> (&level_load), false},
         {0x14023B6A2, 0x14012eb40, reinterpret_cast<void*> (&level_load), false},
         {0x140032D22, 0x140037550, reinterpret_cast<void*> (&renderer_release_world), false},
+        {0x14012D82D, 0x14020A8B0, reinterpret_cast<void*> (&missing_asset_final), false},
         {0x1400F4293, 0x14001be90, reinterpret_cast<void*> (&draw_menu_picture), false},
         {0x1400F449D, 0x14001be90, reinterpret_cast<void*> (&draw_menu_picture), false},
         {0x1400d6690, 0x14001dac0, reinterpret_cast<void*> (&begin_remote_screen_update), false},

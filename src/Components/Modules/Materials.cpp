@@ -17,6 +17,7 @@
 #include "FastFiles.hpp"
 #include "Logger.hpp"
 #include "Renderer.hpp"
+#include "Menu/Backdrop.hpp"
 
 extern "C"
 {
@@ -25,6 +26,10 @@ extern "C"
 
 namespace Components
 {
+	constexpr std::uintptr_t DB_HashReaders = 0x14151D630;
+	constexpr std::uintptr_t DB_HashWriters = 0x14151D634;
+	constexpr std::size_t XAssetEntry_ZoneIndex = 0x10;
+
 	constexpr std::uintptr_t Image_LoadFromFileWithReader_VersionTest = 0x14006A212;
 	static const std::uint8_t versionTest[] = { 0x80, 0x7D, 0xE9, 0x69, 0x75, 0xDE, 0x80, 0x7D, 0xEA, 0x08 };
 
@@ -674,17 +679,41 @@ namespace Components
 		return entry->second;
 	}
 
+	// Whether a zone holds the material, not just a default for it. Takes part in the database's own
+	// reader protocol, as the menus ask while a map is loading behind them. DB_IsXAssetDefault must
+	// not be asked for a missing asset: it keeps its reader count then, and the load never goes on.
+	static bool IsMaterialLoaded(const std::string& name)
+	{
+		auto* const readers = reinterpret_cast<volatile long*>(Utils::Hook::Rebase(DB_HashReaders));
+		auto* const writers = reinterpret_cast<volatile long*>(Utils::Hook::Rebase(DB_HashWriters));
+
+		InterlockedIncrement(readers);
+
+		while (*writers)
+		{
+			Sleep(1);
+		}
+
+		const auto* const entry = reinterpret_cast<const std::uint8_t*>(Game::DB_FindXAssetEntry(Game::ASSET_TYPE_MATERIAL, name.data()));
+		const bool isLoaded = entry && entry[XAssetEntry_ZoneIndex];
+
+		InterlockedDecrement(readers);
+
+		return isLoaded;
+	}
+
 	// A map added after zw3.ff was built has its preview only as a picture in images/.
 	static Game::Material* GetPreviewMaterial(const std::string& name)
 	{
 		static std::unordered_set<std::string> withoutPicture;
 
-		if (!name.starts_with("preview_") || !Game::Sys_IsMainThread() || !FastFiles::Ready() || withoutPicture.contains(name))
+		if (!name.starts_with("preview_") || !Game::Sys_IsMainThread()
+			|| (!FastFiles::Ready() && !Menu::Backdrop::PaintsWhileLoading()) || withoutPicture.contains(name))
 		{
 			return nullptr;
 		}
 
-		if (Game::DB_FindXAssetEntry(Game::ASSET_TYPE_MATERIAL, name.data()) && !Game::DB_IsXAssetDefault(Game::ASSET_TYPE_MATERIAL, name.data()))
+		if (IsMaterialLoaded(name))
 		{
 			return nullptr;
 		}
